@@ -40,7 +40,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("presentation-bot")
 
-VER = "23.1"
+VER = "23.2"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 GIGACHAT_CLIENT_ID = os.getenv("GIGACHAT_CLIENT_ID", "")
@@ -397,13 +397,14 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await generate_simple_flow(update, context, s)
 
 
-PROMPT = (
+# ✅ ИСПРАВЛЕНО: Убраны лишние фигурные скобки из текста промпта, чтобы не ломать .format()
+PROMPT_TEMPLATE = (
     "You are a professional presentation designer and expert content writer. "
     "Return ONLY valid JSON, no markdown fences, no explanations outside JSON. "
     'JSON structure: {"title": string (max 6 words), "subtitle": string (one catchy phrase), '
     '"img": string (3-5 ENGLISH words describing the main photo for title slide), '
     '"intro": string (2-3 engaging sentences introducing the topic), '
-    '"slides": array of EXACTLY {count} objects. Each slide object MUST have these fields: '
+    '"slides": array of EXACTLY {{count}} objects. Each slide object MUST have these fields: '
     '"title" (string, 2-5 words, descriptive NOT generic like "Основная часть"), '
     '"lead" (string, ONE compelling sentence that hooks attention), '
     '"img" (string, 3-5 ENGLISH words with specific visual subject first, e.g. "surgeon operating robot arm"), '
@@ -415,12 +416,12 @@ PROMPT = (
     '"chart" (object with "title", "type" as pie or bar, "data" array of 4-6 objects with "label" and numeric "value"), '
     '"conclusion" (string, 2-3 inspiring closing sentences). '
     "CRITICAL RULES: "
-    "1. Write EVERYTHING strictly in {lang}. Never mix languages. "
+    "1. Write EVERYTHING strictly in {{lang}}. Never mix languages. "
     "2. Slide titles must be SPECIFIC and INFORMATIVE (e.g., 'Диагностика рака с помощью нейросетей' NOT 'Основная часть'). "
     "3. Bullets must contain CONCRETE information: numbers, names, dates, examples. No vague filler. "
     "4. Scheme items must form a LOGICAL SEQUENCE relevant to that slide's content. "
-    "5. Create EXACTLY {count} slides. Count them carefully before responding. "
-    "6. Make it genuinely INTERESTING and EDUCATIONAL. Topic: {topic}"
+    "5. Create EXACTLY {{count}} slides. Count them carefully before responding. "
+    "6. Make it genuinely INTERESTING and EDUCATIONAL. Topic: {{topic}}"
 )
 
 
@@ -529,7 +530,8 @@ async def ask_gigachat(prompt_text):
 
 async def ask_ai_multi(s):
     lang = "Russian" if s.lang == "ru" else "English"
-    prompt = PROMPT.format(lang=lang, count=s.count, topic=s.topic)
+    # ✅ ИСПРАВЛЕНО: Безопасное форматирование промпта
+    prompt = PROMPT_TEMPLATE.format(count=s.count, lang=lang, topic=s.topic)
     
     for attempt in range(3):
         try:
@@ -1162,11 +1164,14 @@ def add_content_slide(prs, item, pal, num, total, img, date_str):
     # Буллеты
     bullet_count = len(bullets_raw)
     if bullet_count > 0:
-        bullets_available_h = Inches(3.2) if img else Inches(4.5)
-        per_bullet_h = bullets_available_h / max(bullet_count, 1)
-        bullet_font_size = min(17, max(13, int(per_bullet_h.pt / 3.5)))
+        # ✅ ИСПРАВЛЕНО: Расчет высоты в пунктах (pt) вместо Emu
+        available_h_emu = (Inches(3.2) if img else Inches(4.5))
+        available_h_pt = available_h_emu / 12700  # Конвертация EMU -> Points
         
-        bt_tb = slide.shapes.add_textbox(Inches(0.55), current_y, bullets_w, bullets_available_h)
+        per_bullet_h_pt = available_h_pt / max(bullet_count, 1)
+        bullet_font_size = min(17, max(13, int(per_bullet_h_pt / 3.5)))
+        
+        bt_tb = slide.shapes.add_textbox(Inches(0.55), current_y, bullets_w, available_h_emu)
         bt_tf = bt_tb.text_frame
         bt_tf.word_wrap = True
         
@@ -1439,7 +1444,7 @@ def build_pptx(content, s, slide_imgs, title_img, quality=85):
     prs.slide_height = Inches(7.5)
     prs.core_properties.title = str(content.get("title") or s.topic)
     prs.core_properties.subject = s.topic
-    prs.core_properties.author = "Presentation Bot v23.1"
+    prs.core_properties.author = "Presentation Bot v23.2"
     prs.core_properties.created = datetime.now()
     date_str = datetime.now().strftime("%d.%m.%Y")
     
