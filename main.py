@@ -40,7 +40,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("presentation-bot")
 
-VER = "23.2"
+VER = "24"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 GIGACHAT_CLIENT_ID = os.getenv("GIGACHAT_CLIENT_ID", "")
@@ -54,7 +54,7 @@ EN_WIKI_API = "https://en.wikipedia.org/w/api.php"
 OPENVERSE_API = "https://api.openverse.org/v1/images/"
 HTTP_HEADERS = {"User-Agent": "presentation-bot/2.0 (telegram bot; contact: dev@example.com)"}
 
-# ✅ ИСПРАВЛЕНО: Правильный официальный URL для OAuth и Chat
+# ✅ Правильный официальный URL для OAuth и Chat
 GIGACHAT_OAUTH_URL = "https://gigachat.devices.sberbank.ru/api/v1/oauth/token"
 REAL_GIGACHAT_API_URL = "https://gigachat.devices.sberbank.ru/api/v1/chat/completions"
 
@@ -397,32 +397,37 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await generate_simple_flow(update, context, s)
 
 
-# ✅ ИСПРАВЛЕНО: Убраны лишние фигурные скобки из текста промпта, чтобы не ломать .format()
-PROMPT_TEMPLATE = (
-    "You are a professional presentation designer and expert content writer. "
-    "Return ONLY valid JSON, no markdown fences, no explanations outside JSON. "
-    'JSON structure: {"title": string (max 6 words), "subtitle": string (one catchy phrase), '
-    '"img": string (3-5 ENGLISH words describing the main photo for title slide), '
-    '"intro": string (2-3 engaging sentences introducing the topic), '
-    '"slides": array of EXACTLY {{count}} objects. Each slide object MUST have these fields: '
-    '"title" (string, 2-5 words, descriptive NOT generic like "Основная часть"), '
-    '"lead" (string, ONE compelling sentence that hooks attention), '
-    '"img" (string, 3-5 ENGLISH words with specific visual subject first, e.g. "surgeon operating robot arm"), '
-    '"bullets" (array of EXACTLY 4 informative strings, each 10-20 words, containing REAL facts/data/examples about THIS SPECIFIC sub-topic), '
-    '"scheme" (array of EXACTLY 3 short strings representing logical steps/phases/aspects of this slide\'s topic, each 3-8 words), '
-    '"fact" (string, one surprising statistic or memorable fact related to this slide), '
-    '"speaker_notes" (string, 2-3 sentences coaching the presenter what to emphasize). '
-    'Also include top-level: "stats" (array of 3 objects with "value" and "label"), '
-    '"chart" (object with "title", "type" as pie or bar, "data" array of 4-6 objects with "label" and numeric "value"), '
-    '"conclusion" (string, 2-3 inspiring closing sentences). '
-    "CRITICAL RULES: "
-    "1. Write EVERYTHING strictly in {{lang}}. Never mix languages. "
-    "2. Slide titles must be SPECIFIC and INFORMATIVE (e.g., 'Диагностика рака с помощью нейросетей' NOT 'Основная часть'). "
-    "3. Bullets must contain CONCRETE information: numbers, names, dates, examples. No vague filler. "
-    "4. Scheme items must form a LOGICAL SEQUENCE relevant to that slide's content. "
-    "5. Create EXACTLY {{count}} slides. Count them carefully before responding. "
-    "6. Make it genuinely INTERESTING and EDUCATIONAL. Topic: {{topic}}"
-)
+# ✅ ГЛАВНОЕ ИСПРАВЛЕНИЕ: Экранирование фигурных скобок {{ }} внутри строки формата
+PROMPT_TEMPLATE = """You are a professional presentation designer and expert content writer. 
+Return ONLY valid JSON, no markdown fences, no explanations outside JSON. 
+
+JSON structure: 
+{{
+  "title": string (max 6 words), 
+  "subtitle": string (one catchy phrase), 
+  "img": string (3-5 ENGLISH words describing the main photo for title slide), 
+  "intro": string (2-3 engaging sentences introducing the topic), 
+  "slides": array of EXACTLY {count} objects. Each slide object MUST have these fields: 
+    "title" (string, 2-5 words, descriptive NOT generic like "Основная часть"), 
+    "lead" (string, ONE compelling sentence that hooks attention), 
+    "img" (string, 3-5 ENGLISH words with specific visual subject first, e.g. "surgeon operating robot arm"), 
+    "bullets" (array of EXACTLY 4 informative strings, each 10-20 words, containing REAL facts/data/examples about THIS SPECIFIC sub-topic), 
+    "scheme" (array of EXACTLY 3 short strings representing logical steps/phases/aspects of this slide's topic, each 3-8 words), 
+    "fact" (string, one surprising statistic or memorable fact related to this slide), 
+    "speaker_notes" (string, 2-3 sentences coaching the presenter what to emphasize). 
+  Also include top-level: 
+  "stats" (array of 3 objects with "value" and "label"), 
+  "chart" (object with "title", "type" as pie or bar, "data" array of 4-6 objects with "label" and numeric "value"), 
+  "conclusion" (string, 2-3 inspiring closing sentences). 
+  
+CRITICAL RULES: 
+1. Write EVERYTHING strictly in {lang}. Never mix languages. 
+2. Slide titles must be SPECIFIC and INFORMATIVE (e.g., 'Диагностика рака с помощью нейросетей' NOT 'Основная часть'). 
+3. Bullets must contain CONCRETE information: numbers, names, dates, examples. No vague filler. 
+4. Scheme items must form a LOGICAL SEQUENCE relevant to that slide's content. 
+5. Create EXACTLY {count} slides. Count them carefully before responding. 
+6. Make it genuinely INTERESTING and EDUCATIONAL. Topic: {topic}
+}}"""
 
 
 def extract_json(text):
@@ -438,7 +443,6 @@ def extract_json(text):
 
 
 async def get_gigachat_access_token():
-    """Получаем временный access token по Client ID и Secret"""
     auth_header = f"Basic {base64.b64encode(f'{GIGACHAT_CLIENT_ID}:{GIGACHAT_AUTH_KEY}'.encode()).decode()}"
     
     payload = {
@@ -473,7 +477,6 @@ async def get_gigachat_access_token():
 
 
 async def ask_gigachat(prompt_text):
-    """Отправляем запрос к GigaChat напрямую через aiohttp"""
     access_token = await get_gigachat_access_token()
     
     messages = [
@@ -481,7 +484,6 @@ async def ask_gigachat(prompt_text):
         {"role": "user", "content": prompt_text}
     ]
     
-    # Пробуем разные модели, начиная с Pro
     models_to_try = ["GigaChat-Pro", "GigaChat-Max", "SberGigaChat-2-Pro"]
     
     for model_name in models_to_try:
@@ -513,7 +515,7 @@ async def ask_gigachat(prompt_text):
                     
                     elif r.status == 400:
                         log.warning(f"Model {model_name} rejected request (400 Bad Request): {err_body[:200]}")
-                        continue # Try next model
+                        continue
                     else:
                         log.error(f"GigaChat API Error {r.status} for {model_name}: {err_body[:500]}")
                         raise RuntimeError(f"GigaChat returned HTTP {r.status}")
@@ -530,8 +532,9 @@ async def ask_gigachat(prompt_text):
 
 async def ask_ai_multi(s):
     lang = "Russian" if s.lang == "ru" else "English"
-    # ✅ ИСПРАВЛЕНО: Безопасное форматирование промпта
-    prompt = PROMPT_TEMPLATE.format(count=s.count, lang=lang, topic=s.topic)
+    # ✅ Безопасное форматирование: заменяем двойные скобки {{ }} на одинарные { } перед отправкой
+    safe_prompt_template = PROMPT_TEMPLATE.replace('{{', '{').replace('}}', '}')
+    prompt = safe_prompt_template.format(count=s.count, lang=lang, topic=s.topic)
     
     for attempt in range(3):
         try:
@@ -557,7 +560,6 @@ async def ask_ai_multi(s):
     raise RuntimeError("All 3 attempts to get AI content failed")
 
 
-# УЛУЧШЕННЫЙ fallback из Википедии — теперь с реальной структурой
 async def smart_fallback_from_wikipedia(s):
     api = WIKI_API if s.lang == "ru" else EN_WIKI_API
     params = {
@@ -568,7 +570,7 @@ async def smart_fallback_from_wikipedia(s):
         "gsrlimit": "1",
         "gsrnamespace": "0",
         "prop": "extracts|pageimages",
-        "exintro": "0",  # НЕ только введение, а весь текст
+        "exintro": "0",
         "explaintext": "1",
         "piprop": "thumbnail",
         "pithumbsize": "900",
@@ -585,10 +587,7 @@ async def smart_fallback_from_wikipedia(s):
     full_extract = (page.get("extract") or "").strip()
     thumbnail_url = (page.get("thumbnail") or {}).get("source")
     
-    # Разбиваем на предложения
     all_sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+", full_extract) if x.strip()]
-    
-    # Фильтруем хорошие предложения (длинные, информативные)
     good_sentences = [sent for sent in all_sentences if 25 < len(sent) < 250]
     
     if not good_sentences:
@@ -598,12 +597,9 @@ async def smart_fallback_from_wikipedia(s):
                           "Перспективы развития направления"]
     
     slides = []
-    
-    # Определяем разделы статьи через заголовки (если есть)
     sections = re.split(r"\n==+\s*(.+?)\s*==+\n?", full_extract)
     
     if len(sections) >= 4:
-        # Есть реальные секции из Википедии
         section_titles = []
         section_texts = []
         for i in range(1, len(sections), 2):
@@ -623,7 +619,6 @@ async def smart_fallback_from_wikipedia(s):
                 extra = [sent for sent in good_sentences if sent not in bullets][:3-len(bullets)]
                 bullets.extend(extra)
             
-            # ИСПРАВЛЕНО: Схема всегда заполняется реальными данными из буллетов
             scheme_items = []
             for j in range(min(3, len(bullets))):
                 item = bullets[j][:60] if len(bullets[j]) > 60 else bullets[j]
@@ -639,7 +634,6 @@ async def smart_fallback_from_wikipedia(s):
                 "speaker_notes": f"Расскажите подробнее про «{section_titles[i]}».",
             })
     else:
-        # Нет секций — делим текст равномерно
         chunk_size = max(3, len(good_sentences) // (s.count - 2)) if s.count > 2 else 3
         num_sections = min(s.count - 2, max(3, len(good_sentences) // chunk_size))
         
@@ -678,9 +672,7 @@ async def smart_fallback_from_wikipedia(s):
                     if f not in bullets:
                         bullets.append(f)
             
-            # ИСПРАВЛЕНО: Схема всегда заполняется реальными данными из буллетов
             scheme_items = [b[:55] for b in bullets[:3]]
-            
             title = titles_pool[i] if i < len(titles_pool) else f"Аспект {i+1}"
             
             slides.append({
@@ -693,7 +685,6 @@ async def smart_fallback_from_wikipedia(s):
                 "speaker_notes": f"Раскройте тему «{title}» подробнее.",
             })
     
-    # Добавляем заключение если нужно
     if len(slides) < s.count - 1:
         last_bullets = good_sentences[-3:] if len(good_sentences) >= 3 else ["Итоги рассмотрения", "Запомните главное"]
         slides.append({
@@ -785,7 +776,6 @@ async def _download_image(sess, url, quality=85):
 async def fetch_topic_image(query, quality=85):
     timeout = aiohttp.ClientTimeout(total=6, connect=3)
     async with aiohttp.ClientSession(timeout=timeout, headers=HTTP_HEADERS) as sess:
-        # Источник 1: Wikimedia Commons (самый надёжный)
         try:
             params = {
                 "action": "query", "format": "json",
@@ -824,7 +814,6 @@ async def fetch_topic_image(query, quality=85):
         except Exception as e:
             log.debug("commons failed for %s: %s", query[:30], e)
         
-        # Источник 2: Wikipedia article thumbnails
         try:
             params = {
                 "action": "query", "format": "json",
@@ -850,7 +839,6 @@ async def fetch_topic_image(query, quality=85):
         except Exception as e:
             log.debug("wiki image failed for %s: %s", query[:30], e)
         
-        # Источник 3: Openverse
         try:
             async with sess.get(OPENVERSE_API, params={"q": query, "page_size": "8", "license_type": "all"}) as r:
                 if r.status == 200:
@@ -870,7 +858,6 @@ async def fetch_topic_image(query, quality=85):
 
 
 async def fetch_images_parallel(queries, limit=6, quality=85):
-    """Параллельная загрузка картинок с общим таймаутом"""
     tasks = []
     task_indices = []
     for i, q in enumerate(queries):
@@ -885,7 +872,7 @@ async def fetch_images_parallel(queries, limit=6, quality=85):
     try:
         results = await asyncio.wait_for(
             asyncio.gather(*tasks, return_exceptions=True),
-            timeout=20  # Общий таймаут 20 секунд
+            timeout=20
         )
     except asyncio.TimeoutError:
         log.warning("Image loading global timeout exceeded (20s)")
@@ -903,7 +890,7 @@ async def fetch_images_parallel(queries, limit=6, quality=85):
     return out
 
 
-# ==================== ДИЗАЙН СЛАЙДОВ (ПОЛНОСТЬЮ ПЕРЕРАБОТАН) ====================
+# ==================== ДИЗАЙН СЛАЙДОВ ====================
 
 def set_bg(slide, color):
     slide.background.fill.solid()
@@ -951,7 +938,6 @@ def add_text_box(slide, x, y, w, h, text, size, color, bold=False, italic=False,
 
 
 def truncate_text(text, max_chars):
-    """Безопасно обрезает текст, сохраняя слова целыми"""
     if len(text) <= max_chars:
         return text
     truncated = text[:max_chars]
@@ -962,7 +948,6 @@ def truncate_text(text, max_chars):
 
 
 def fit_font_size(text, box_width_inches, target_height_pt, base_size, min_size=10):
-    """Подбирает размер шрифта чтобы текст помещался"""
     approx_chars_per_line = int(box_width_inches * 72 / (base_size * 0.55))
     lines_needed = max(1, len(text) // approx_chars_per_line + 1)
     estimated_height = lines_needed * base_size * 1.3
@@ -972,12 +957,11 @@ def fit_font_size(text, box_width_inches, target_height_pt, base_size, min_size=
     return max(min_size, int(base_size * scale))
 
 
-# --- ТИТУЛЬНЫЙ СЛАЙД (с большим заголовком!) ---
+# --- ТИТУЛЬНЫЙ СЛАЙД ---
 def add_title_slide(prs, content, pal, s, img, date_str):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     set_bg(slide, pal["bg"])
     
-    # Декоративные круги
     add_rect(slide, Inches(-1.8), Inches(4.8), Inches(5.5), Inches(5.5), pal["accent2"], MSO_SHAPE.OVAL)
     add_rect(slide, Inches(10.8), Inches(-2.5), Inches(5.5), Inches(5.5), pal["accent"], MSO_SHAPE.OVAL)
     
@@ -985,40 +969,32 @@ def add_title_slide(prs, content, pal, s, img, date_str):
     subtitle_text = str(content.get("subtitle") or "")
     intro_text = str(content.get("intro") or "")
     
-    # Если есть картинка — заголовок слева, картинка справа
     if img:
         text_area_w = Inches(7.0)
-        # БОЛЬШОЙ заголовок
         title_size = fit_font_size(title_text, 7.0, 180, 54, min_size=28)
         add_text_box(slide, Inches(0.8), Inches(1.2), text_area_w, Inches(2.8),
                      title_text, title_size, pal["text"], bold=True, font=pal["hfont"], line_spacing=1.1)
         
-        # Акцентная линия под заголовком
         add_rect(slide, Inches(0.85), Inches(4.1), Inches(3.2), Inches(0.08), pal["accent"])
         
-        # Подзаголовок
         if subtitle_text:
             sub_size = fit_font_size(subtitle_text, 7.0, 50, 22, min_size=14)
             add_text_box(slide, Inches(0.85), Inches(4.35), text_area_w, Inches(0.7),
                          subtitle_text, sub_size, pal["muted"], font=pal["bfont"])
         
-        # Интро
         if intro_text:
             intro_truncated = truncate_text(intro_text, 200)
             intro_size = fit_font_size(intro_truncated, 7.0, 80, 18, min_size=12)
             add_text_box(slide, Inches(0.85), Inches(5.1), text_area_w, Inches(1.2),
                          intro_truncated, intro_size, pal["accent"], italic=True, font=pal["bfont"])
         
-        # Картинка справа (большая!)
         pic_x = Inches(8.2)
         pic_y = Inches(1.0)
         pic_w = Inches(4.6)
         pic_h = Inches(5.2)
-        # Рамка вокруг картинки
         add_rect(slide, pic_x - Inches(0.06), pic_y - Inches(0.06), pic_w + Inches(0.12), pic_h + Inches(0.12), pal["accent"])
         slide.shapes.add_picture(io.BytesIO(img), pic_x, pic_y, width=pic_w, height=pic_h)
     else:
-        # Без картинки — заголовок по центру на всю ширину
         title_size = fit_font_size(title_text, 11.5, 200, 60, min_size=32)
         add_text_box(slide, Inches(0.9), Inches(1.5), Inches(11.5), Inches(3.0),
                      title_text, title_size, pal["text"], bold=True, align=PP_ALIGN.CENTER, font=pal["hfont"], line_spacing=1.1)
@@ -1036,78 +1012,16 @@ def add_title_slide(prs, content, pal, s, img, date_str):
             add_text_box(slide, Inches(1.5), Inches(5.7), Inches(10.3), Inches(1.0),
                          intro_truncated, intro_size, pal["accent"], italic=True, align=PP_ALIGN.CENTER, font=pal["bfont"])
     
-    # Дата внизу
     add_text_box(slide, Inches(0.5), Inches(7.05), Inches(5.0), Inches(0.35),
                  f"📅 {date_str}", 11, pal["muted"], font=pal["bfont"])
 
 
-# --- ОГЛАВЛЕНИЕ (компактное) ---
-def add_agenda_slide(prs, titles, pal, date_str):
-    slide = prs.slides.add_slide(prs.slide_layouts[6])
-    set_bg(slide, pal["bg"])
-    add_rect(slide, 0, 0, Inches(0.15), prs.slide_height, pal["accent2"])
-    add_rect(slide, 0, 0, prs.slide_width, Inches(0.1), pal["accent"])
-    
-    add_text_box(slide, Inches(0.6), Inches(0.3), Inches(12.1), Inches(0.8),
-                 "Содержание", 36, pal["text"], bold=True, font=pal["hfont"])
-    add_rect(slide, Inches(0.62), Inches(1.15), Inches(2.4), Inches(0.06), pal["accent"])
-    
-    display_titles = titles[:10]
-    half = (len(display_titles) + 1) // 2
-    col1 = display_titles[:half]
-    col2 = display_titles[half:]
-    
-    # Колонка 1
-    tb1 = slide.shapes.add_textbox(Inches(0.7), Inches(1.5), Inches(5.8), Inches(5.5))
-    tf1 = tb1.text_frame
-    tf1.word_wrap = True
-    for i, t in enumerate(col1):
-        p = tf1.paragraphs[0] if i == 0 else tf1.add_paragraph()
-        p.space_after = Pt(12)
-        r1 = p.add_run()
-        r1.text = f"{i+1:02d}  "
-        r1.font.size = Pt(18)
-        r1.font.bold = True
-        r1.font.color.rgb = pal["accent"]
-        r1.font.name = pal["hfont"]
-        r2 = p.add_run()
-        r2.text = truncate_text(str(t), 45)
-        r2.font.size = Pt(18)
-        r2.font.color.rgb = pal["text"]
-        r2.font.name = pal["bfont"]
-    
-    # Колонка 2
-    if col2:
-        tb2 = slide.shapes.add_textbox(Inches(6.8), Inches(1.5), Inches(5.8), Inches(5.5))
-        tf2 = tb2.text_frame
-        tf2.word_wrap = True
-        for i, t in enumerate(col2):
-            p = tf2.paragraphs[0] if i == 0 else tf2.add_paragraph()
-            p.space_after = Pt(12)
-            r1 = p.add_run()
-            r1.text = f"{half+i+1:02d}  "
-            r1.font.size = Pt(18)
-            r1.font.bold = True
-            r1.font.color.rgb = pal["accent"]
-            r1.font.name = pal["hfont"]
-            r2 = p.add_run()
-            r2.text = truncate_text(str(t), 45)
-            r2.font.size = Pt(18)
-            r2.font.color.rgb = pal["text"]
-            r2.font.name = pal["bfont"]
-    
-    add_text_box(slide, Inches(0.5), Inches(7.05), Inches(5.0), Inches(0.35),
-                 f"📅 {date_str}", 11, pal["muted"], font=pal["bfont"])
-
-
-# --- КОНТЕНТНЫЙ СЛАЙД (главный тип, много информации) ---
+# --- КОНТЕНТНЫЙ СЛАЙД (без оглавления!) ---
 def add_content_slide(prs, item, pal, num, total, img, date_str):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     set_bg(slide, pal["bg"])
     
-    # Левая акцентная полоса
     add_rect(slide, 0, 0, Inches(0.15), prs.slide_height, pal["accent2"])
-    # Верхняя тонкая линия
     add_rect(slide, 0, 0, prs.slide_width, Inches(0.08), pal["accent"])
     
     title_text = str(item.get("title") or f"Слайд {num}")
@@ -1116,8 +1030,8 @@ def add_content_slide(prs, item, pal, num, total, img, date_str):
     scheme_raw = item.get("scheme") or []
     fact_text = str(item.get("fact") or "")
     
-    # === ЗАГОЛОВОК (крупный, нумерованный) ===
-    num_str = f"{num - 2:02d}"
+    # Заголовок
+    num_str = f"{num - 1:02d}" # Нумерация начинается с 1 так как нет титульного слайда в списке контента
     header_tb = slide.shapes.add_textbox(Inches(0.5), Inches(0.2), Inches(12.5), Inches(0.95))
     hdr_tf = header_tb.text_frame
     hdr_tf.word_wrap = True
@@ -1135,10 +1049,8 @@ def add_content_slide(prs, item, pal, num, total, img, date_str):
     hr2.font.color.rgb = pal["text"]
     hr2.font.name = pal["hfont"]
     
-    # Линия под заголовком
     add_rect(slide, Inches(0.55), Inches(1.18), Inches(2.8), Inches(0.06), pal["accent"])
     
-    # === ЛЕЙД (подзаголовок-введение к слайду) ===
     current_y = Inches(1.35)
     if lead_text:
         lead_truncated = truncate_text(lead_text, 180)
@@ -1147,11 +1059,8 @@ def add_content_slide(prs, item, pal, num, total, img, date_str):
                      lead_truncated, lead_size, pal["muted"], italic=True, font=pal["bfont"])
         current_y = Inches(1.85)
     
-    # === ОСНОВНАЯ ОБЛАСТЬ: буллеты + схема + картинка ===
-    
-    # Определяем размеры зон
+    # Основной блок
     if img:
-        # Картинка справа сверху
         bullets_w = Inches(7.8)
         pic_x = Inches(8.6)
         pic_y = current_y
@@ -1161,12 +1070,10 @@ def add_content_slide(prs, item, pal, num, total, img, date_str):
         bullets_w = Inches(12.0)
         pic_x = None
     
-    # Буллеты
     bullet_count = len(bullets_raw)
     if bullet_count > 0:
-        # ✅ ИСПРАВЛЕНО: Расчет высоты в пунктах (pt) вместо Emu
         available_h_emu = (Inches(3.2) if img else Inches(4.5))
-        available_h_pt = available_h_emu / 12700  # Конвертация EMU -> Points
+        available_h_pt = available_h_emu / 12700
         
         per_bullet_h_pt = available_h_pt / max(bullet_count, 1)
         bullet_font_size = min(17, max(13, int(per_bullet_h_pt / 3.5)))
@@ -1188,29 +1095,22 @@ def add_content_slide(prs, item, pal, num, total, img, date_str):
             br1.font.name = pal["bfont"]
             
             br2 = bp.add_run()
-            # Обрезаем каждый буллет до разумной длины
             max_bullet_chars = 160 if img else 200
             br2.text = truncate_text(bullet, max_bullet_chars)
             br2.font.size = Pt(bullet_font_size)
             br2.font.color.rgb = pal["text"]
             br2.font.name = pal["bfont"]
     
-    # Картинка (если есть)
     if img and pic_x:
-        # Белая рамка-фон
         add_rect(slide, pic_x - Inches(0.05), pic_y - Inches(0.05), pic_w + Inches(0.1), pic_h + Inches(0.1), pal["panel"])
-        # Акцентная граница
         add_rect(slide, pic_x - Inches(0.03), pic_y - Inches(0.03), pic_w + Inches(0.06), pic_h + Inches(0.06), pal["accent"])
         slide.shapes.add_picture(io.BytesIO(img), pic_x, pic_y, width=pic_w, height=pic_h)
     
-    # === СХЕМА (нижняя часть слайда) ===
+    # Схема
     scheme_y = Inches(5.0)
-    
-    # ИСПРАВЛЕНО: Проверяем что схема содержит реальные данные
     valid_scheme = []
     for si in (scheme_raw or []):
         s_clean = str(si).strip()
-        # Пропускаем заглушки типа "Шаг 1..."
         if len(s_clean) >= 5 and not s_clean.startswith("Шаг"):
             valid_scheme.append(truncate_text(s_clean, 40))
     
@@ -1225,7 +1125,6 @@ def add_content_slide(prs, item, pal, num, total, img, date_str):
         for si, step_text in enumerate(valid_scheme[:4]):
             bx = start_x + si * (box_w + gap + arrow_w)
             
-            # Rounded rectangle box
             box = add_rounded_rect(slide, bx, scheme_y, box_w, Inches(1.1),
                                    pal["panel"], pal["accent"], Pt(1.5))
             box_tf = box.text_frame
@@ -1236,7 +1135,6 @@ def add_content_slide(prs, item, pal, num, total, img, date_str):
             box_tf.margin_top = Inches(0.05)
             box_tf.margin_bottom = Inches(0.05)
             
-            # Номер шага
             step_num_p = box_tf.paragraphs[0]
             step_num_r = step_num_p.add_run()
             step_num_r.text = f"{si+1}. "
@@ -1245,7 +1143,6 @@ def add_content_slide(prs, item, pal, num, total, img, date_str):
             step_num_r.font.color.rgb = pal["accent"]
             step_num_r.font.name = pal["bfont"]
             
-            # Текст шага
             step_text_p = box_tf.add_paragraph()
             step_text_r = step_text_p.add_run()
             step_text_r.text = step_text
@@ -1255,14 +1152,12 @@ def add_content_slide(prs, item, pal, num, total, img, date_str):
             step_text_r.font.name = pal["bfont"]
             step_text_p.alignment = PP_ALIGN.CENTER
             
-            # Стрелка между блоками
             if si < n_boxes - 1:
                 arrow_x = bx + box_w + Inches(0.05)
                 arrow_y_pos = scheme_y + Inches(0.4)
                 add_rect(slide, arrow_x, arrow_y_pos, arrow_w, Inches(0.25),
                          pal["accent"], MSO_SHAPE.RIGHT_ARROW)
     else:
-        # Если нет валидной схемы — показываем факт крупнее
         if fact_text:
             fact_card_y = scheme_y
             add_rounded_rect(slide, Inches(0.5), fact_card_y, Inches(12.3), Inches(1.0),
@@ -1270,18 +1165,15 @@ def add_content_slide(prs, item, pal, num, total, img, date_str):
             add_text_box(slide, Inches(0.8), fact_card_y + Inches(0.15), Inches(11.7), Inches(0.7),
                          "💡 " + truncate_text(fact_text, 200), 16, pal["text"], italic=True, font=pal["bfont"])
     
-    # === ФАКТ (если схема заняла место — ставим компактно над схемой) ===
     if fact_text and valid_scheme and len(valid_scheme) >= 2:
         fact_bar_y = Inches(4.55)
         add_rect(slide, Inches(0.5), fact_bar_y, Inches(12.3), Inches(0.35), pal["panel"], MSO_SHAPE.ROUNDED_RECTANGLE)
         add_text_box(slide, Inches(0.7), fact_bar_y + Inches(0.03), Inches(11.9), Inches(0.3),
                      "💡 " + truncate_text(fact_text, 150), 13, pal["accent"], italic=True, font=pal["bfont"])
     
-    # === НОМЕР СТРАНИЦЫ ===
     add_text_box(slide, Inches(11.9), Inches(7.1), Inches(1.3), Inches(0.3),
                  f"{num} / {total}", 11, pal["muted"], align=PP_ALIGN.RIGHT, font=pal["bfont"])
     
-    # Заметки докладчика
     notes = slide.notes_slide.notes_text_frame
     speaker = str(item.get("speaker_notes") or "")
     notes.text = speaker if speaker else f"Слайд {num}: {title_text}"
@@ -1444,7 +1336,7 @@ def build_pptx(content, s, slide_imgs, title_img, quality=85):
     prs.slide_height = Inches(7.5)
     prs.core_properties.title = str(content.get("title") or s.topic)
     prs.core_properties.subject = s.topic
-    prs.core_properties.author = "Presentation Bot v23.2"
+    prs.core_properties.author = "Presentation Bot v24"
     prs.core_properties.created = datetime.now()
     date_str = datetime.now().strftime("%d.%m.%Y")
     
@@ -1455,17 +1347,28 @@ def build_pptx(content, s, slide_imgs, title_img, quality=85):
     pal["bfont"] = bfont
     
     slides = content.get("slides", [])[:s.count]
+    
+    # ✅ Фильтрация: убираем пустые слайды (меньше 2 буллетов или без заголовка)
+    filtered_slides = []
+    for sl in slides:
+        bullets = sl.get("bullets", [])
+        title = sl.get("title", "")
+        if len(bullets) >= 2 and title:
+            filtered_slides.append(sl)
+    
+    slides = filtered_slides
+    
     stats = content.get("stats") or []
     has_stats = isinstance(stats, list) and bool(stats)
     rows = chart_rows(content.get("chart"))
     has_chart = bool(rows)
     
-    total = 2 + len(slides) + (1 if has_stats else 0) + (1 if has_chart else 0) + 1
+    # Подсчет общего количества слайдов (титульный + контент + статистика + график + финал)
+    total = 1 + len(slides) + (1 if has_stats else 0) + (1 if has_chart else 0) + 1
     
     add_title_slide(prs, content, pal, s, title_img, date_str)
-    add_agenda_slide(prs, [it.get("title", "") for it in slides], pal, date_str)
     
-    num = 3
+    num = 2
     for i, item in enumerate(slides):
         img = slide_imgs[i] if i < len(slide_imgs) else None
         add_content_slide(prs, item, pal, num, total, img, date_str)
@@ -1541,7 +1444,6 @@ async def generate_simple_flow(update, context, s):
     t0 = time.monotonic()
     
     try:
-        # Этап 1: Текст
         await send_stage(status_msg, 0)
         source = "AI"
         wiki_thumb = None
@@ -1555,7 +1457,6 @@ async def generate_simple_flow(update, context, s):
                 source = "wiki"
             except Exception as we:
                 log.error(f"Wikipedia fallback also failed: {we}")
-                # Последний шанс — минимальная заглушка
                 content = {
                     "title": s.topic,
                     "subtitle": "Автоматически сгенерированная презентация",
@@ -1600,7 +1501,6 @@ async def generate_simple_flow(update, context, s):
         s.last_content = content
         slides = content.get("slides", [])[:s.count]
         
-        # Этап 2: Фото (параллельно, с увеличенным лимитом)
         await send_stage(status_msg, 1)
         queries = [str(it.get("img") or it.get("title") or s.topic) for it in slides]
         slide_imgs = await fetch_images_parallel(queries, limit=6, quality=85)
@@ -1624,7 +1524,6 @@ async def generate_simple_flow(update, context, s):
         s.last_imgs = slide_imgs
         s.last_title_img = title_img
         
-        # Этап 3: Сборка
         await send_stage(status_msg, 2)
         data = build_pptx(content, s, slide_imgs, title_img)
         
@@ -1644,7 +1543,6 @@ async def generate_simple_flow(update, context, s):
             data = build_pptx(content, s, slide_imgs_recomp, title_img_recomp)
             file_size_mb = len(data) / (1024 * 1024)
         
-        # Этап 4: Отправка
         await send_stage(status_msg, 3)
         name = re.sub(r"[^\w\- ]+", "", s.topic).strip()[:40]
         name = name or "presentation"
@@ -1667,7 +1565,6 @@ async def generate_simple_flow(update, context, s):
             caption=caption,
         )
         
-        # ✅ ИСПРАВЛЕНО: Безопасное создание клавиатуры редактирования
         kb_rows = []
         btn_row = []
         for i in range(1, min(len(slides), 8) + 1):
@@ -1678,7 +1575,6 @@ async def generate_simple_flow(update, context, s):
         if btn_row:
             kb_rows.append(btn_row)
         
-        # Добавляем кнопку перегенерации отдельным рядом
         kb_rows.append([InlineKeyboardButton("🔄 Перегенерировать", callback_data="regen")])
         
         final_kb = InlineKeyboardMarkup(kb_rows)
