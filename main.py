@@ -36,7 +36,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("presentation-bot")
 
-VER = "26"
+VER = "27"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 GIGACHAT_CLIENT_ID = os.getenv("GIGACHAT_CLIENT_ID", "")
@@ -45,11 +45,9 @@ GIGACHAT_SCOPE = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
 
 PORT = int(os.getenv("PORT", "10000"))
 
-# ПРАВИЛЬНЫЕ адреса API Сбера
 GIGACHAT_OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
 GIGACHAT_API_BASE = "https://gigachat.devices.sberbank.ru/api/v1"
 
-# Сертификаты Сбера выпущены российским УЦ - отключаем проверку только для Сбера
 GIGACHAT_SSL = ssl.create_default_context()
 GIGACHAT_SSL.check_hostname = False
 GIGACHAT_SSL.verify_mode = ssl.CERT_NONE
@@ -61,6 +59,32 @@ OPENVERSE_API = "https://api.openverse.org/v1/images/"
 HTTP_HEADERS = {"User-Agent": "presentation-bot/3.0 (telegram bot)"}
 
 COUNTS = (3, 5, 7, 10, 12, 15)
+
+# Мини-T9: частые опечатки в темах
+TYPO_FIXES = {
+    "удин": "ужин", "ужинн": "ужин", "завтракк": "завтрак", "обедд": "обед",
+    "интелект": "интеллект", "искуственный": "искусственный", "искусствнный": "искусственный",
+    "нейросети": "нейросети", "презентация": "презентация", "презинтация": "презентация",
+    "медицина": "медицина", "медицине": "медицине", "какие": "какие",
+    "приготовить": "приготовить", "приготвить": "приготовить", "рецепты": "рецепты",
+    "расказать": "рассказать", "росказать": "рассказать", "история": "история",
+    "касмас": "космос", "космас": "космос", "планы": "планы", "бизнес": "бизнес",
+    "здоровье": "здоровье", "спотр": "спорт", "футболл": "футбол",
+}
+
+
+def normalize_topic(text):
+    text = re.sub(r"\s+", " ", (text or "").strip())
+    words = text.split(" ")
+    fixed = []
+    for w in words:
+        key = w.lower().strip(".,!?;:")
+        if key in TYPO_FIXES and TYPO_FIXES[key] != key:
+            fixed.append(TYPO_FIXES[key])
+        else:
+            fixed.append(w)
+    return " ".join(fixed)
+
 
 PALETTE_NAMES = {
     "dark": "🌙 тёмная", "light": "☀️ светлая", "color": "🎨 яркая",
@@ -122,7 +146,7 @@ THEME_KEYWORDS = (
     (("школ", "учеб", "образован", "курс", "student", "lesson", "exam"), "edu"),
     (("спорт", "футбол", "fitness", "olympic", "match"), "sport"),
     (("искусств", "культур", "музык", "театр", "design", "paint"), "art"),
-    (("еда", "кулинар", "рецепт", "готов", "ужин", "обед", "food", "cook", "dish", "dinner"), "food"),
+    (("еда", "кулинар", "рецепт", "готов", "ужин", "обед", "завтрак", "food", "cook", "dish", "dinner"), "food"),
     (("путешеств", "туризм", "отпуск", "travel", "trip", "city"), "travel"),
     (("истор", "древн", "войн", "импер", "history", "war", "king"), "history"),
     (("наук", "физик", "хим", "биолог", "math", "physics", "bio"), "science"),
@@ -139,6 +163,7 @@ WHITE = RGBColor(0xFF, 0xFF, 0xFF)
 class Session:
     def __init__(self):
         self.topic = ""
+        self.source = ""
         self.count = 10
         self.lang = "ru"
         self.style = "auto"
@@ -218,8 +243,11 @@ def settings_keyboard(s):
 
 
 def settings_text(s):
+    extra = ""
+    if s.source:
+        extra = "\n📄 Текст-основа: " + str(len(s.source)) + " символов (презентация будет по нему)"
     return (
-        "📌 Тема: " + s.topic + "\n\n"
+        "📌 Тема: " + s.topic + extra + "\n\n"
         "Слайдов: " + str(s.count) + "   Оформление: " + style_label(s) + "\n"
         "Настрой и жми «Создать». Или напиши новую тему сообщением.\n"
         "Команды: /help, /status, /content"
@@ -235,15 +263,15 @@ async def refresh(q, s):
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sessions[update.effective_user.id] = Session()
-    if GIGACHAT_CLIENT_ID and GIGACHAT_AUTH_KEY:
+    if GIGACHAT_AUTH_KEY:
         status = "✅ Ключи GigaChat на месте. Проверить связь: /status"
     else:
-        status = "⚠️ Ключи GigaChat не найдены в Environment! Бот будет работать от Википедии."
+        status = "⚠️ Ключи GigaChat не найдены в Environment!"
     await update.message.reply_text(
-        "Привет! Я делаю презентации .pptx: дизайн под тему, картинки, "
-        "диаграммы, схемы и факты.\n\n"
-        "Напиши тему одним сообщением.\n"
-        "Например: «Искусственный интеллект в медицине».\n\n"
+        "Привет! Я делаю презентации .pptx строго по твоему запросу.\n\n"
+        "• Короткое сообщение = тема презентации\n"
+        "• Длинный текст (220+ символов) = презентация по этому тексту\n\n"
+        "Например: «Что приготовить на ужин» или «Искусственный интеллект в медицине».\n\n"
         + status + "\n\n(версия " + VER + ")"
     )
 
@@ -256,17 +284,18 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         token = await get_gigachat_access_token(force=True)
         models = await get_available_models(token)
-        text = "✅ GigaChat работает!\n\n🔑 Токен получен (живёт 30 минут)\n🤖 Доступные модели:\n"
-        text += "\n".join("• " + m for m in models[:8]) if models else "• (список пуст, попробуем GigaChat)"
+        text = "✅ GigaChat работает!\n\n🔑 Токен получен (автообновление каждые 30 мин)\n🤖 Доступные модели:\n"
+        text += "\n".join("• " + m for m in models[:8]) if models else "• (список пуст, пробуем GigaChat)"
         await msg.edit_text(text)
     except Exception as e:
-        await msg.edit_text("❌ GigaChat недоступен.\nПричина: " + str(e)[:300] + "\n\nЕсли ошибка 401 — ключ неверный, получи новый в кабинете Сбера.")
+        await msg.edit_text("❌ GigaChat недоступен.\nПричина: " + str(e)[:300])
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "📚 Справка\n\n"
-        "1. Напиши тему\n2. Выбери число слайдов, язык, стиль\n3. Жми «Создать»\n\n"
+        "1. Напиши тему ИЛИ пришли длинный текст-основу\n"
+        "2. Выбери число слайдов, язык, стиль\n3. Жми «Создать»\n\n"
         "Команды:\n/start — заново\n/status — проверить GigaChat\n"
         "/content — текст последней презентации\n/cancel — отменить правку\n\n"
         "После генерации можно нажать номер слайда и поменять заголовок.\n\nВерсия " + VER
@@ -312,7 +341,15 @@ async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if s.busy:
         await update.message.reply_text("⏳ Подожди, я ещё делаю предыдущую презентацию.")
         return
-    s.topic = text[:300]
+
+    if len(text) > 220:
+        s.source = text[:4000]
+        first_line = text.split("\n")[0].strip()
+        s.topic = normalize_topic(first_line[:80]) or "Презентация по тексту"
+    else:
+        s.source = ""
+        s.topic = normalize_topic(text[:300])
+
     if s.topic not in s.history:
         s.history.append(s.topic)
         if len(s.history) > 5:
@@ -346,6 +383,7 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             recent = s.history[-3:]
             if 0 <= idx < len(recent):
                 s.topic = recent[idx]
+                s.source = ""
                 await q.answer()
                 await refresh(q, s)
             else:
@@ -383,38 +421,40 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await generate_simple_flow(update, context, s)
 
 
-# Промпт с плейсхолдерами __COUNT__ и т.д. - никаких .format(), скобки JSON не ломаются
 PROMPT_TEMPLATE = """You are a professional presentation designer and expert content writer.
 Return ONLY valid JSON, no markdown fences, no explanations outside JSON.
 
+THE USER'S REQUEST (build the presentation EXACTLY about this, do not replace or broaden it):
+"__TOPIC__"
+
 JSON structure:
 {
-  "title": "string, max 6 words",
+  "title": "clean presentation title that preserves the EXACT meaning of the user request; fix typos; if the request is a question, turn it into a title like 'Ужин: 7 быстрых идей'",
   "subtitle": "one catchy phrase",
   "img": "3-5 ENGLISH words for the title slide photo",
-  "intro": "2-3 engaging sentences introducing the topic",
+  "intro": "2-3 engaging sentences introducing exactly this topic",
   "slides": [ EXACTLY __COUNT__ objects, each:
     {
-      "title": "2-5 words, SPECIFIC and informative, not generic",
+      "title": "2-5 words, SPECIFIC to this topic, not generic",
       "lead": "ONE compelling sentence",
       "img": "3-5 ENGLISH words, specific visual subject first",
-      "bullets": ["exactly 4 strings, 10-20 words each, REAL facts/numbers/examples"],
-      "scheme": ["exactly 3 short strings, 3-8 words each, logical steps of this slide topic"],
-      "fact": "one surprising statistic or memorable fact",
+      "bullets": ["exactly 4 strings, 10-20 words each, REAL facts/numbers/examples directly about the user request"],
+      "scheme": ["exactly 3 short strings, 3-8 words each, logical steps of this slide"],
+      "fact": "one surprising statistic or memorable fact about this slide",
       "speaker_notes": "2-3 sentences for the presenter"
     }
   ],
   "stats": [3 objects with "value" and "label"],
   "chart": {"title": "string", "type": "pie or bar", "data": [4-6 objects with "label" and numeric "value"]},
-  "conclusion": "2-3 inspiring closing sentences"
+  "conclusion": "2-3 closing sentences that answer the user request"
 }
 
 RULES:
 1. Write EVERYTHING strictly in __LANG__. Never mix languages.
-2. Slide titles must be SPECIFIC (e.g. 'Диагностика рака нейросетями', NOT 'Основная часть').
-3. Bullets: concrete info - numbers, names, dates, examples. No filler.
-4. Create EXACTLY __COUNT__ slides. Count them before responding.
-Topic: __TOPIC__"""
+2. The presentation MUST answer/cover the user request precisely. If it is a question (e.g. 'what to cook for dinner'), every slide must give concrete answers: real dishes, ingredients, steps, times.
+3. Slide titles SPECIFIC (e.g. 'Паста карбонара за 20 минут', NOT 'Основная часть').
+4. Bullets: concrete info - numbers, names, dates, examples. No filler.
+5. Create EXACTLY __COUNT__ slides. Count them before responding."""
 
 
 def extract_json(text):
@@ -514,7 +554,7 @@ async def get_available_models(token):
 
 def _model_priority(available):
     preferred = [
-        "GigaChat", "GigaChat-2", "GigaChat-Lite", "GigaChat-3-Ultra",
+        "GigaChat", "GigaChat-2", "GigaChat-Lite", "GigaChat-Plus",
         "GigaChat-2-Pro", "GigaChat-Pro", "GigaChat-2-Max", "GigaChat-Max",
     ]
     if not available:
@@ -530,7 +570,7 @@ async def ask_gigachat(prompt_text):
     candidates = _model_priority(available)
 
     messages = [
-        {"role": "system", "content": "You are an expert presentation writer. Respond with valid JSON only."},
+        {"role": "system", "content": "You are an expert presentation writer. Respond with valid JSON only. Follow the user's topic exactly."},
         {"role": "user", "content": prompt_text},
     ]
     last_err = "no models tried"
@@ -592,6 +632,12 @@ async def ask_ai_multi(s):
         .replace("__LANG__", lang)
         .replace("__TOPIC__", s.topic)
     )
+    if s.source:
+        prompt += (
+            "\n\nSOURCE MATERIAL FROM THE USER. Base ALL slides strictly on this text, "
+            "do not invent unrelated content:\n" + s.source
+        )
+
     best = None
     for attempt in range(2):
         try:
@@ -641,9 +687,9 @@ async def smart_fallback_from_wikipedia(s):
     all_sentences = [x.strip() for x in re.split(r"(?<=[.!?])\s+", full_extract) if x.strip()]
     good = [x for x in all_sentences if 25 < len(x) < 250]
     if not good:
-        good = ["Основные сведения о теме " + article_title,
-                "Практическое значение и применение темы",
-                "Ключевые аспекты и перспективы развития"]
+        good = ["Основные сведения по запросу «" + s.topic + "»",
+                "Практическое значение и применение",
+                "Ключевые аспекты и перспективы"]
 
     slides = []
     sections = re.split(r"\n==+\s*(.+?)\s*==+\n?", full_extract)
@@ -692,14 +738,14 @@ async def smart_fallback_from_wikipedia(s):
             })
 
     result = {
-        "title": article_title,
-        "subtitle": "По материалам Википедии • " + datetime.now().strftime("%d.%m.%Y"),
+        "title": s.topic,
+        "subtitle": "По материалам открытых источников • " + datetime.now().strftime("%d.%m.%Y"),
         "img": article_title,
-        "intro": "Обзор темы «" + article_title + "» по энциклопедическим источникам.",
+        "intro": "Обзор по запросу «" + s.topic + "».",
         "slides": slides[:s.count],
         "stats": [],
         "chart": None,
-        "conclusion": "Мы рассмотрели основные грани темы «" + article_title + "».",
+        "conclusion": "Мы рассмотрели основные стороны запроса «" + s.topic + "».",
     }
     log.info("Wikipedia fallback: %d slides", len(result["slides"]))
     return result, thumbnail_url
@@ -1198,8 +1244,6 @@ def build_pptx(content, s, slide_imgs, title_img):
     pal["hfont"], pal["bfont"] = hfont, bfont
 
     slides = content.get("slides", [])[:s.count]
-    slides = [sl for sl in slides if sl.get("title") and len(sl.get("bullets") or []) >= 2] or slides
-
     stats = content.get("stats") or []
     has_stats = isinstance(stats, list) and bool(stats)
     rows = chart_rows(content.get("chart"))
@@ -1243,7 +1287,7 @@ async def rebuild_and_send(update, context, s):
 
 
 STAGE_MESSAGES = [
-    "🧠 Пишу текст презентации (GigaChat)…",
+    "🧠 GigaChat пишет текст по твоему запросу…",
     "🖼 Ищу подходящие фотографии…",
     "🎨 Оформляю слайды…",
     "📦 Готовлю файл…",
@@ -1282,7 +1326,7 @@ async def generate_simple_flow(update, context, s):
                     "title": s.topic,
                     "subtitle": "Обзор темы",
                     "img": s.topic,
-                    "intro": "Презентация по теме «" + s.topic + "».",
+                    "intro": "Презентация по запросу «" + s.topic + "».",
                     "slides": [
                         {"title": "Введение в тему", "lead": "Знакомство с предметом",
                          "img": s.topic,
@@ -1318,7 +1362,7 @@ async def generate_simple_flow(update, context, s):
                          "fact": "", "speaker_notes": "Подведите итог."},
                     ],
                     "stats": [], "chart": None,
-                    "conclusion": "Мы рассмотрели ключевые аспекты темы «" + s.topic + "».",
+                    "conclusion": "Мы рассмотрели ключевые аспекты запроса «" + s.topic + "».",
                 }
                 source = "stub"
 
@@ -1367,7 +1411,7 @@ async def generate_simple_flow(update, context, s):
         caption += "🎨 " + PALETTE_NAMES.get(resolve_style(s), "") + " | 🖼 " + str(pics) + " фото | 📝 " + str(words) + " слов\n"
         caption += "v" + VER + " | " + str(len(slides)) + " слайдов | " + "{:.1f}".format(size_mb) + " MB"
         if source == "AI":
-            caption += "\n🤖 GigaChat: " + str(content.get("_model", ""))
+            caption += "\n🤖 GigaChat: " + str(content.get("_model", "")) + " — текст по твоему запросу"
         elif source == "wiki":
             caption += "\n⚠️ GigaChat недоступен (" + ai_error + ") → Википедия"
         else:
