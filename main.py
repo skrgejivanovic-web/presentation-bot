@@ -14,9 +14,7 @@ import aiohttp
 from aiohttp import web
 from PIL import Image
 from pptx import Presentation
-from pptx.chart.data import CategoryChartData
 from pptx.dml.color import RGBColor
-from pptx.enum.chart import XL_CHART_TYPE, XL_LEGEND_POSITION
 from pptx.enum.shapes import MSO_SHAPE
 from pptx.enum.text import PP_ALIGN, MSO_ANCHOR
 from pptx.util import Inches, Pt
@@ -36,7 +34,7 @@ logging.basicConfig(
 )
 log = logging.getLogger("presentation-bot")
 
-VER = "27"
+VER = "28"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 GIGACHAT_CLIENT_ID = os.getenv("GIGACHAT_CLIENT_ID", "")
@@ -60,16 +58,12 @@ HTTP_HEADERS = {"User-Agent": "presentation-bot/3.0 (telegram bot)"}
 
 COUNTS = (3, 5, 7, 10, 12, 15)
 
-# Мини-T9: частые опечатки в темах
 TYPO_FIXES = {
     "удин": "ужин", "ужинн": "ужин", "завтракк": "завтрак", "обедд": "обед",
     "интелект": "интеллект", "искуственный": "искусственный", "искусствнный": "искусственный",
-    "нейросети": "нейросети", "презентация": "презентация", "презинтация": "презентация",
-    "медицина": "медицина", "медицине": "медицине", "какие": "какие",
-    "приготовить": "приготовить", "приготвить": "приготовить", "рецепты": "рецепты",
-    "расказать": "рассказать", "росказать": "рассказать", "история": "история",
-    "касмас": "космос", "космас": "космос", "планы": "планы", "бизнес": "бизнес",
-    "здоровье": "здоровье", "спотр": "спорт", "футболл": "футбол",
+    "презинтация": "презентация", "приготвить": "приготовить",
+    "расказать": "рассказать", "росказать": "рассказать",
+    "касмас": "космос", "космас": "космос", "спотр": "спорт", "футболл": "футбол",
 }
 
 
@@ -143,7 +137,7 @@ THEME_KEYWORDS = (
     (("природ", "экол", "лес", "растен", "животн", "климат", "ocean", "wildlife", "eco"), "nature"),
     (("финанс", "деньг", "банк", "инвест", "эконом", "бизнес", "budget", "stock", "profit"), "finance"),
     (("техно", "робот", "программ", "нейросет", "интеллект", "computer", "digital", "code", " ai "), "tech"),
-    (("школ", "учеб", "образован", "курс", "student", "lesson", "exam"), "edu"),
+    (("школ", "учеб", "образован", "курс", "student", "lesson", "exam", "теплиц", "урожай", "проект"), "edu"),
     (("спорт", "футбол", "fitness", "olympic", "match"), "sport"),
     (("искусств", "культур", "музык", "театр", "design", "paint"), "art"),
     (("еда", "кулинар", "рецепт", "готов", "ужин", "обед", "завтрак", "food", "cook", "dish", "dinner"), "food"),
@@ -429,7 +423,7 @@ THE USER'S REQUEST (build the presentation EXACTLY about this, do not replace or
 
 JSON structure:
 {
-  "title": "clean presentation title that preserves the EXACT meaning of the user request; fix typos; if the request is a question, turn it into a title like 'Ужин: 7 быстрых идей'",
+  "title": "clean presentation title that preserves the EXACT meaning of the user request; fix typos",
   "subtitle": "one catchy phrase",
   "img": "3-5 ENGLISH words for the title slide photo",
   "intro": "2-3 engaging sentences introducing exactly this topic",
@@ -451,7 +445,7 @@ JSON structure:
 
 RULES:
 1. Write EVERYTHING strictly in __LANG__. Never mix languages.
-2. The presentation MUST answer/cover the user request precisely. If it is a question (e.g. 'what to cook for dinner'), every slide must give concrete answers: real dishes, ingredients, steps, times.
+2. The presentation MUST answer/cover the user request precisely. If it is a question, every slide must give concrete answers.
 3. Slide titles SPECIFIC (e.g. 'Паста карбонара за 20 минут', NOT 'Основная часть').
 4. Bullets: concrete info - numbers, names, dates, examples. No filler.
 5. Create EXACTLY __COUNT__ slides. Count them before responding."""
@@ -881,6 +875,14 @@ def set_bg(slide, color):
     slide.background.fill.fore_color.rgb = color
 
 
+def mix(c1, c2, t):
+    return RGBColor(
+        int(c1[0] + (c2[0] - c1[0]) * t),
+        int(c1[1] + (c2[1] - c1[1]) * t),
+        int(c1[2] + (c2[2] - c1[2]) * t),
+    )
+
+
 def add_rect(slide, x, y, w, h, color, shape=MSO_SHAPE.RECTANGLE):
     sp = slide.shapes.add_shape(shape, x, y, w, h)
     sp.fill.solid()
@@ -941,6 +943,10 @@ def fit_font_size(text, box_width_inches, target_height_pt, base_size, min_size=
     return max(min_size, int(base_size * target_height_pt / est))
 
 
+def fmt_val(v):
+    return str(int(v)) if abs(v - int(v)) < 0.01 else "{:.1f}".format(v)
+
+
 def clean_bullets(raw, limit=4):
     out = []
     for b in raw or []:
@@ -963,8 +969,8 @@ def chart_rows(chart):
             value = float(d.get("value", 0))
         except (TypeError, ValueError):
             continue
-        if label and value != 0:
-            rows.append((label, abs(value)))
+        if label and value > 0:
+            rows.append((label, value))
         if len(rows) >= 6:
             break
     return rows if len(rows) >= 2 else []
@@ -1164,10 +1170,11 @@ def add_stats_slide(prs, stats, pal, num, total, date_str):
     for i, st in enumerate(stats[:3]):
         cx, cy, ch = start_x + i * (card_w + gap), Inches(1.8), Inches(3.5)
         add_rounded_rect(slide, cx, cy, card_w, ch, pal["panel"], pal["accent"], Pt(2))
+        add_rect(slide, cx + Inches(0.25), cy + Inches(0.25), Inches(0.6), Inches(0.07), pal["accent"])
         value = str(st.get("value", "?")) if isinstance(st, dict) else str(st)
         label = str(st.get("label", "")) if isinstance(st, dict) else ""
         vs = fit_font_size(value, 3.2, 80, 52, min_size=28)
-        add_text_box(slide, cx + Inches(0.2), cy + Inches(0.5), card_w - Inches(0.4), Inches(1.5),
+        add_text_box(slide, cx + Inches(0.2), cy + Inches(0.6), card_w - Inches(0.4), Inches(1.5),
                      value, vs, pal["accent"], bold=True, align=PP_ALIGN.CENTER, font=pal["hfont"])
         lsz = fit_font_size(label, 3.2, 60, 18, min_size=12)
         add_text_box(slide, cx + Inches(0.2), cy + Inches(2.2), card_w - Inches(0.4), Inches(1.0),
@@ -1176,41 +1183,79 @@ def add_stats_slide(prs, stats, pal, num, total, date_str):
                  str(num) + " / " + str(total), 11, pal["muted"], align=PP_ALIGN.RIGHT, font=pal["bfont"])
 
 
-def add_chart_slide(prs, chart, rows, pal, num, total, date_str):
+# НОВЫЙ ДАШБОРД вместо уродливой диаграммы: всё рисуется фигурами в цветах темы
+def add_data_slide(prs, chart, rows, pal, num, total, date_str):
     slide = prs.slides.add_slide(prs.slide_layouts[6])
     set_bg(slide, pal["bg"])
     add_rect(slide, 0, 0, Inches(0.15), prs.slide_height, pal["accent2"])
     add_rect(slide, 0, 0, prs.slide_width, Inches(0.08), pal["accent"])
+
+    title = str(chart.get("title") or "Данные в цифрах")
     add_text_box(slide, Inches(0.6), Inches(0.3), Inches(12.1), Inches(0.8),
-                 str(chart.get("title") or "Данные"), 36, pal["text"], bold=True, font=pal["hfont"])
+                 truncate_text(title, 55), 36, pal["text"], bold=True, font=pal["hfont"])
     add_rect(slide, Inches(0.62), Inches(1.15), Inches(2.4), Inches(0.06), pal["accent"])
-    cd = CategoryChartData()
-    cd.categories = [truncate_text(r[0], 30) for r in rows]
-    cd.add_series("Значения", [r[1] for r in rows])
-    ctype = XL_CHART_TYPE.PIE
-    if str(chart.get("type", "")).lower() == "bar":
-        ctype = XL_CHART_TYPE.BAR_CLUSTERED
-    gf = slide.shapes.add_chart(ctype, Inches(1.2), Inches(1.5), Inches(10.9), Inches(5.3), cd)
-    ch = gf.chart
-    try:
-        ch.has_legend = True
-        ch.legend.position = XL_LEGEND_POSITION.BOTTOM
-        ch.legend.include_in_layout = False
-        ch.font.size = Pt(13)
-        ch.font.color.rgb = pal["text"]
-        plot = ch.plots[0]
-        plot.has_data_labels = True
-        plot.data_labels.font.size = Pt(12)
-        plot.data_labels.font.color.rgb = pal["text"]
-        if ctype == XL_CHART_TYPE.PIE:
-            cycle = (pal["accent"], pal["accent2"], pal["muted"])
-            for pi, point in enumerate(plot.series[0].points):
-                point.format.fill.solid()
-                point.format.fill.fore_color.rgb = cycle[pi % len(cycle)]
-    except Exception as e:
-        log.warning("chart styling skipped: %s", e)
+    add_text_box(slide, Inches(0.62), Inches(1.28), Inches(12.0), Inches(0.4),
+                 "Наглядное распределение значений", 15, pal["muted"], italic=True, font=pal["bfont"])
+
+    total_sum = sum(v for _, v in rows)
+    max_val = max(v for _, v in rows)
+    leader_label, leader_val = max(rows, key=lambda r: r[1])
+    leader_pct = (leader_val / total_sum * 100) if total_sum > 0 else 0
+    is_pie = str(chart.get("type", "")).lower() == "pie"
+
+    # Левая карточка "ВСЕГО" + инсайт
+    lx, ly, lw, lh = Inches(0.6), Inches(1.85), Inches(3.3), Inches(5.0)
+    add_rounded_rect(slide, lx, ly, lw, lh, pal["panel"], pal["accent"], Pt(1.5))
+    add_text_box(slide, lx + Inches(0.25), ly + Inches(0.3), lw - Inches(0.5), Inches(0.35),
+                 "ВСЕГО", 13, pal["muted"], bold=True, font=pal["bfont"])
+    if is_pie and 95 <= total_sum <= 105:
+        total_display = "100%"
+        total_label = "сумма долей"
+    else:
+        total_display = fmt_val(total_sum)
+        total_label = "по всем категориям"
+    ts = fit_font_size(total_display, 2.8, 70, 46, min_size=26)
+    add_text_box(slide, lx + Inches(0.2), ly + Inches(0.7), lw - Inches(0.4), Inches(1.1),
+                 total_display, ts, pal["accent"], bold=True, font=pal["hfont"])
+    add_text_box(slide, lx + Inches(0.25), ly + Inches(1.85), lw - Inches(0.5), Inches(0.35),
+                 total_label, 12, pal["muted"], font=pal["bfont"])
+    add_rect(slide, lx + Inches(0.25), ly + Inches(2.35), lw - Inches(0.5), Inches(0.03),
+             mix(pal["accent"], pal["bg"], 0.6))
+    add_text_box(slide, lx + Inches(0.25), ly + Inches(2.55), lw - Inches(0.5), Inches(0.3),
+                 "🏆 ЛИДЕР", 12, pal["muted"], bold=True, font=pal["bfont"])
+    add_text_box(slide, lx + Inches(0.25), ly + Inches(2.9), lw - Inches(0.5), Inches(0.7),
+                 truncate_text(leader_label, 26), 17, pal["text"], bold=True, font=pal["bfont"])
+    add_text_box(slide, lx + Inches(0.25), ly + Inches(3.6), lw - Inches(0.5), Inches(0.5),
+                 "{:.0f}% всех значений".format(leader_pct), 20, pal["accent"], bold=True, font=pal["hfont"])
+    add_text_box(slide, lx + Inches(0.25), ly + Inches(4.25), lw - Inches(0.5), Inches(0.5),
+                 "Категорий: " + str(len(rows)), 13, pal["muted"], font=pal["bfont"])
+
+    # Правая зона: полосы с крупными цифрами
+    rx, rw = Inches(4.35), Inches(8.35)
+    track_color = mix(pal["accent"], pal["bg"], 0.85)
+    bar_other = mix(pal["accent"], pal["bg"], 0.45)
+    step = 0.85
+    for i, (label, value) in enumerate(rows[:6]):
+        ry = Inches(1.85 + i * step)
+        pct = (value / total_sum * 100) if total_sum > 0 else 0
+        is_leader = (label == leader_label and value == leader_val)
+        add_text_box(slide, rx, ry, Inches(5.6), Inches(0.32),
+                     truncate_text(label, 34), 15, pal["text"], bold=True, font=pal["bfont"])
+        val_color = pal["accent"] if is_leader else pal["text"]
+        add_text_box(slide, rx + rw - Inches(2.6), ry - Inches(0.04), Inches(2.6), Inches(0.4),
+                     fmt_val(value), 19, val_color, bold=True, align=PP_ALIGN.RIGHT, font=pal["hfont"])
+        bar_y = ry + Inches(0.38)
+        add_rounded_rect(slide, rx, bar_y, rw, Inches(0.26), track_color)
+        fill_w = max(Inches(0.35), int(rw * (value / max_val)))
+        fill_color = pal["accent"] if is_leader else bar_other
+        add_rounded_rect(slide, rx, bar_y, fill_w, Inches(0.26), fill_color)
+        add_text_box(slide, rx, bar_y + Inches(0.28), rw, Inches(0.2),
+                     "{:.0f}%".format(pct), 11, pal["muted"], font=pal["bfont"])
+
     add_text_box(slide, Inches(11.9), Inches(7.1), Inches(1.3), Inches(0.3),
                  str(num) + " / " + str(total), 11, pal["muted"], align=PP_ALIGN.RIGHT, font=pal["bfont"])
+    notes = slide.notes_slide.notes_text_frame
+    notes.text = "Подчеркните лидера: " + leader_label + " ({:.0f}%).".format(leader_pct)
 
 
 def add_final_slide(prs, content, pal, num, total, date_str):
@@ -1260,7 +1305,7 @@ def build_pptx(content, s, slide_imgs, title_img):
         add_stats_slide(prs, stats, pal, num, total, date_str)
         num += 1
     if has_chart:
-        add_chart_slide(prs, content.get("chart"), rows, pal, num, total, date_str)
+        add_data_slide(prs, content.get("chart"), rows, pal, num, total, date_str)
         num += 1
     add_final_slide(prs, content, pal, num, total, date_str)
 
