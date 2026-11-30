@@ -31,7 +31,7 @@ from telegram.ext import (
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 log = logging.getLogger("presentation-bot")
 
-VER = "36"
+VER = "37"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 GIGACHAT_CLIENT_ID = os.getenv("GIGACHAT_CLIENT_ID", "")
@@ -49,9 +49,10 @@ COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 WIKI_API = "https://ru.wikipedia.org/w/api.php"
 EN_WIKI_API = "https://en.wikipedia.org/w/api.php"
 OPENVERSE_API = "https://api.openverse.org/v1/images/"
-HTTP_HEADERS = {"User-Agent": "presentation-bot/11.0 (telegram bot)"}
+HTTP_HEADERS = {"User-Agent": "presentation-bot/12.0 (telegram bot)"}
 
 COUNTS = (3, 5, 7, 10, 12, 15)
+MIN_PHOTOS = 5
 
 TYPO_FIXES = {
     "удин": "ужин", "ужинн": "ужин", "завтракк": "завтрак", "обедд": "обед",
@@ -299,7 +300,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Привет! Я делаю презентации .pptx строго по твоему запросу.\n\n"
         "• Короткое сообщение = тема\n• Длинный текст (220+ символов) = презентация по нему\n"
-        "• Нет фото? Место займёт карточка с подробностями, а не пустота\n\n"
+        "• Гарантия: минимум 5 фото на презентацию (добираю из пула темы)\n\n"
         + st + "\n\n(версия " + VER + ")")
 
 
@@ -445,15 +446,15 @@ JSON:
 {
   "title": "clean title preserving exact meaning, max 6 words",
   "subtitle": "one catchy phrase",
-  "img": "3-5 ENGLISH words, concrete visual scene for title",
+  "img": "2-3 ENGLISH words, the MAIN concrete object of the topic (e.g. 'rebar concrete')",
   "intro": "2-3 engaging sentences",
   "slides": [ EXACTLY __COUNT__ objects:
     {
       "title": "2-4 words SPECIFIC, short",
       "lead": "ONE compelling sentence",
-      "img": "EXACT English name of the visual subject of THIS slide, 3-6 words",
+      "img": "2-3 ENGLISH words naming the concrete visual object of THIS slide (e.g. 'steel rebar', 'concrete pouring')",
       "bullets": ["exactly 4 strings, 10-18 words each, REAL facts/numbers/examples about THIS slide"],
-      "details": ["2-3 strings, 8-16 words each, EXTRA interesting details about this slide (used when no photo)"],
+      "details": ["2-3 strings, 8-16 words each, EXTRA interesting details about this slide"],
       "scheme": ["3-4 short strings, 3-7 words each, logical steps or types"],
       "fact": "one surprising fact, max 20 words",
       "speaker_notes": "2-3 sentences for the presenter"
@@ -469,9 +470,10 @@ JSON:
 
 RULES:
 1. All text in __LANG__ (img fields English). Units inside stats values also in __LANG__.
-2. Absurd/fictional topics: invent consistent playful details ABOUT EXACTLY the topic, never substitute.
-3. Titles SHORT and specific; bullets concrete with numbers/names/examples.
-4. EXACTLY __COUNT__ slides."""
+2. img fields must be SHORT (2-3 words) and name a real photographable object.
+3. Absurd/fictional topics: invent consistent playful details ABOUT EXACTLY the topic.
+4. Titles SHORT and specific; bullets concrete.
+5. EXACTLY __COUNT__ slides."""
 
 
 def extract_json(text):
@@ -720,10 +722,10 @@ def _hits(qt, tt):
 
 def _size_ok(inf):
     w, h = inf.get("width", 0), inf.get("height", 0)
-    if w < 500 or h < 350:
+    if w < 400 or h < 300:
         return False
     rat = w / max(h, 1)
-    return 0.55 <= rat <= 2.2
+    return 0.5 <= rat <= 2.4
 
 
 POSTER_WORDS = ("poster", "typography", "logo", "wordmark", "how long")
@@ -747,16 +749,32 @@ async def _dl(sess, url, q=85):
         return None
 
 
-async def fetch_img(query, ru_title=None, q=85):
-    qt = _ptoks(query)
-    rt = _ptoks(ru_title) if ru_title else []
-    qwords = re.findall(r"[a-z]{3,}", (query or "").lower())
-    ruwords = re.findall(r"[а-яё]{3,}", (ru_title or "").lower())
-    need = 2 if len(qt) >= 3 else 1
+def short_queries(img_en, ru_title, topic):
+    en = re.findall(r"[a-z]{3,}", (img_en or "").lower())
+    ru = re.findall(r"[а-яё]{4,}", (ru_title or "").lower())
+    rt = re.findall(r"[а-яё]{4,}", (topic or "").lower())
+    qs = []
+    if en:
+        qs.append(" ".join(en[:2]))
+        qs.append(en[0])
+        if len(en) > 2:
+            qs.append(" ".join(en[-2:]))
+    if ru:
+        qs.append(" ".join(ru[:2]))
+        qs.append(ru[0])
+    if rt and rt[0] not in qs:
+        qs.append(rt[0])
+    en_single = en[0] if en else ""
+    ru_single = ru[0] if ru else (rt[0] if rt else "")
+    return qs, en_single, ru_single
+
+
+async def fetch_img(queries, en_single, ru_single, q=85):
     cands = []
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6, connect=3), headers=HTTP_HEADERS) as sess:
-        async def commons(srch, bonus):
+        async def commons(srch, qt, bonus):
             res = []
+            need = 2 if len(qt) >= 2 else 1
             try:
                 p = {"action": "query", "format": "json", "generator": "search", "gsrnamespace": "6",
                      "gsrsearch": srch, "gsrlimit": "8", "prop": "imageinfo",
@@ -773,28 +791,28 @@ async def fetch_img(query, ru_title=None, q=85):
                     tt = _ptoks(ttl)
                     h = _hits(qt, tt)
                     if h >= need:
-                        first = any(_tok_hit(qt[0], b) for b in tt) if qt else False
                         u = inf.get("thumburl") or inf.get("url")
                         if u:
-                            res.append((h * 10 + bonus + (2 if first else 0), u))
+                            res.append((h * 10 + bonus, u))
             except Exception:
                 pass
             return res
 
-        async def wiki_gen(api, qu, qt_use, bonus):
+        async def wiki_gen(api, word, bonus):
             res = []
-            if not qu:
+            if not word:
                 return res
+            qt = _ptoks(word)
             try:
-                p = {"action": "query", "format": "json", "generator": "search", "gsrsearch": qu,
+                p = {"action": "query", "format": "json", "generator": "search", "gsrsearch": word,
                      "gsrlimit": "5", "gsrnamespace": "0", "prop": "pageimages",
                      "piprop": "thumbnail", "pithumbsize": "900"}
                 async with sess.get(api, params=p) as r:
                     d = await r.json(content_type=None)
                 for pg in ((d.get("query") or {}).get("pages") or {}).values():
                     tt = _ptoks(pg.get("title", ""))
-                    h = _hits(qt_use, tt)
-                    if h >= 1 and (len(tt) <= 2 or h >= 2):
+                    h = _hits(qt, tt)
+                    if h >= 1:
                         u = (pg.get("thumbnail") or {}).get("source", "")
                         if u:
                             res.append((h * 10 + bonus, u))
@@ -802,27 +820,30 @@ async def fetch_img(query, ru_title=None, q=85):
                 pass
             return res
 
-        async def rest(base, ttl, qt_use):
+        async def rest(base, word):
             res = []
-            if not ttl:
+            if not word:
                 return res
+            qt = _ptoks(word)
             try:
-                u = base.replace("/w/api.php", "") + "/api/rest_v1/page/summary/" + urllib.parse.quote(ttl.replace(" ", "_"))
+                u = base.replace("/w/api.php", "") + "/api/rest_v1/page/summary/" + urllib.parse.quote(word.capitalize())
                 async with sess.get(u) as r:
                     if r.status == 200:
                         d = await r.json(content_type=None)
                         th = (d.get("thumbnail") or {}).get("source")
-                        h = _hits(qt_use, _ptoks(d.get("title", "")))
+                        h = _hits(qt, _ptoks(d.get("title", "")))
                         if th and h >= 1:
                             res.append((h * 10 + 6, th))
             except Exception:
                 pass
             return res
 
-        async def openv():
+        async def openv(qq):
             res = []
+            qt = _ptoks(qq)
+            need = 2 if len(qt) >= 2 else 1
             try:
-                async with sess.get(OPENVERSE_API, params={"q": query, "page_size": "8"}) as r:
+                async with sess.get(OPENVERSE_API, params={"q": qq, "page_size": "8"}) as r:
                     if r.status == 200:
                         for rx in (await r.json(content_type=None)).get("results") or []:
                             ttl = rx.get("title", "")
@@ -838,24 +859,21 @@ async def fetch_img(query, ru_title=None, q=85):
             return res
 
         jobs = []
-        if qwords:
-            jobs.append(commons("filetype:bitmap " + " ".join("intitle:" + t for t in qwords[:3]), 3))
-        jobs.append(commons("filetype:bitmap " + query, 0))
-        if ruwords:
-            jobs.append(commons("filetype:bitmap " + " ".join(ruwords[:3]), 0))
-        jobs.append(wiki_gen(EN_WIKI_API, query, qt, 1))
-        if ru_title:
-            jobs.append(wiki_gen(WIKI_API, ru_title, rt, 0))
-        jobs.append(rest(EN_WIKI_API, query, qt))
-        if ru_title:
-            jobs.append(rest(WIKI_API, ru_title, rt))
-        jobs.append(openv())
-        outs = await asyncio.gather(*[asyncio.wait_for(j, 6) for j in jobs], return_exceptions=True)
+        for qq in queries[:4]:
+            jobs.append(commons("filetype:bitmap " + qq, _ptoks(qq), 3 if len(qq.split()) >= 2 else 1))
+        if en_single:
+            jobs.append(wiki_gen(EN_WIKI_API, en_single, 1))
+            jobs.append(rest(EN_WIKI_API, en_single))
+        if ru_single:
+            jobs.append(wiki_gen(WIKI_API, ru_single, 1))
+            jobs.append(rest(WIKI_API, ru_single))
+        if queries:
+            jobs.append(openv(queries[0]))
+        outs = await asyncio.gather(*[asyncio.wait_for(j, 5) for j in jobs], return_exceptions=True)
         for o in outs:
             if isinstance(o, list):
                 cands.extend(o)
     if not cands:
-        log.info("img NONE for %s -> detail card", query)
         return None
     cands.sort(key=lambda x: -x[0])
     seen = set()
@@ -869,28 +887,54 @@ async def fetch_img(query, ru_title=None, q=85):
         ims = await asyncio.gather(*[asyncio.wait_for(_dl(s2, u, q), 8) for u in urls], return_exceptions=True)
     for im in ims:
         if isinstance(im, bytes):
-            log.info("img OK for %s", query)
             return im
     return None
 
 
-async def fetch_imgs(queries, ru_titles=None, limit=10, q=85):
+async def fetch_imgs(slides, topic, limit=10, q=85):
     tasks, idxs = [], []
-    for i, x in enumerate(queries):
-        if i >= limit or not x:
+    for i, x in enumerate(slides):
+        if i >= limit:
             continue
-        rt = ru_titles[i] if ru_titles and i < len(ru_titles) else None
-        tasks.append(fetch_img(x, rt, q)); idxs.append(i)
-    out = [None] * len(queries)
+        qs, en_s, ru_s = short_queries(str(x.get("img") or ""), str(x.get("title") or ""), topic)
+        tasks.append(fetch_img(qs, en_s, ru_s, q)); idxs.append(i)
+    out = [None] * len(slides)
     if not tasks:
         return out
     try:
-        res = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=30)
+        res = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=25)
     except asyncio.TimeoutError:
         res = [None] * len(tasks)
     for i, r in zip(idxs, res):
         out[i] = None if isinstance(r, BaseException) else r
     return out
+
+
+async def fetch_pool(content, topic, want=6, q=85):
+    en = re.findall(r"[a-z]{3,}", str(content.get("img") or "").lower())
+    ru = re.findall(r"[а-яё]{4,}", topic.lower())
+    qs = []
+    if en:
+        qs.append(" ".join(en[:2])); qs.append(en[0])
+    if ru:
+        qs.append(" ".join(ru[:2])); qs.append(ru[0])
+        if len(ru) > 1:
+            qs.append(ru[1])
+    if en and len(en) > 1:
+        qs.append(en[1])
+    tasks = [fetch_img([qq], en[0] if en else "", ru[0] if ru else "", q) for qq in qs[:want]]
+    try:
+        res = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=20)
+    except asyncio.TimeoutError:
+        res = []
+    pool = []
+    seen = set()
+    for r in res:
+        if isinstance(r, bytes):
+            k = r[:200]
+            if k not in seen:
+                seen.add(k); pool.append(r)
+    return pool
 
 
 # ==================== ГРАФИКА ====================
@@ -1489,7 +1533,7 @@ async def rebuild_and_send(update, context, s):
         await update.effective_chat.send_message("😔 Ошибка: " + str(e)[:200])
 
 
-STAGES = ["🧠 GigaChat пишет текст…", "🖼 Ищу точные фото…", "🎨 Подбираю обои под тему…",
+STAGES = ["🧠 GigaChat пишет текст…", "🖼 Ищу фото короткими запросами…", "🎨 Подбираю обои под тему…",
           "📦 Готовлю файл…", "✅ Презентация готова!"]
 
 
@@ -1573,9 +1617,7 @@ async def generate_simple_flow(update, context, s):
             content["chart"] = None
         s.last_content = content
         await stage(status, 1)
-        queries = [str(x.get("img") or x.get("title") or s.topic) for x in slides]
-        ru_titles = [str(x.get("title") or "") for x in slides]
-        imgs = await fetch_imgs(queries, ru_titles, limit=min(len(slides), 10), q=85)
+        imgs = await fetch_imgs(slides, s.topic, limit=min(len(slides), 10), q=85)
         timg = None
         if wthumb:
             try:
@@ -1583,12 +1625,17 @@ async def generate_simple_flow(update, context, s):
                     timg = await _dl(sess, wthumb, 85)
             except Exception:
                 pass
-        if not timg:
-            try:
-                r = await fetch_imgs([str(content.get("img") or s.topic)], [s.topic], limit=1, q=85)
-                timg = r[0] if r else None
-            except Exception:
-                pass
+        pics = sum(1 for x in imgs if x)
+        if pics < MIN_PHOTOS or not timg:
+            pool = await fetch_pool(content, s.topic, want=6, q=85)
+            pi = 0
+            for i in range(len(imgs)):
+                if not imgs[i] and pi < len(pool):
+                    imgs[i] = pool[pi]; pi += 1
+            if not timg and pi < len(pool):
+                timg = pool[pi]; pi += 1
+            if not timg and pool:
+                timg = pool[0]
         pics = sum(1 for x in imgs if x) + (1 if timg else 0)
         ph = sum(1 for x in imgs if not x)
         s.last_imgs, s.last_title_img = imgs, timg
@@ -1596,9 +1643,17 @@ async def generate_simple_flow(update, context, s):
         data = build_pptx(content, s, imgs, timg)
         mb = len(data) / 1048576
         if mb > 7:
-            imgs = await fetch_imgs(queries, ru_titles, limit=min(len(slides), 10), q=55)
-            s.last_imgs = imgs
-            data = build_pptx(content, s, imgs, timg)
+            imgs2 = []
+            for im in imgs:
+                if im:
+                    try:
+                        imgs2.append(prepare_image(im, q=55))
+                    except Exception:
+                        imgs2.append(im)
+                else:
+                    imgs2.append(None)
+            s.last_imgs = imgs2
+            data = build_pptx(content, s, imgs2, timg)
             mb = len(data) / 1048576
         await stage(status, 3)
         name = re.sub(r"[^\w\- ]+", "", s.topic).strip()[:40] or "presentation"
