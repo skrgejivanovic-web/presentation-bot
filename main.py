@@ -31,7 +31,7 @@ from telegram.ext import (
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 log = logging.getLogger("presentation-bot")
 
-VER = "38"
+VER = "39"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 GIGACHAT_CLIENT_ID = os.getenv("GIGACHAT_CLIENT_ID", "")
@@ -48,7 +48,9 @@ GIGACHAT_SSL.verify_mode = ssl.CERT_NONE
 COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 WIKI_API = "https://ru.wikipedia.org/w/api.php"
 EN_WIKI_API = "https://en.wikipedia.org/w/api.php"
-HTTP_HEADERS = {"User-Agent": "presentation-bot/13.0 (telegram bot)"}
+OPENVERSE_API = "https://api.openverse.org/v1/images/"
+FLICKR_FEED = "https://www.flickr.com/services/feeds/photos_public.gne"
+HTTP_HEADERS = {"User-Agent": "presentation-bot/14.0 (telegram bot)"}
 
 COUNTS = (3, 5, 7, 10, 12, 15)
 MIN_PHOTOS = 5
@@ -298,7 +300,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     st = "✅ Ключи GigaChat на месте. Проверка: /status" if GIGACHAT_AUTH_KEY else "⚠️ Ключи GigaChat не найдены!"
     await update.message.reply_text(
         "Привет! Я делаю презентации .pptx строго по твоему запросу.\n\n"
-        "• Фото беру из статьи Википедии по теме — они точно про тему\n"
+        "• 7 сервисов фото работают параллельно\n"
         "• Гарантия: минимум 5 фото на презентацию\n\n"
         + st + "\n\n(версия " + VER + ")")
 
@@ -711,7 +713,6 @@ STOP = {"the", "and", "for", "with", "from", "that", "this", "into", "over", "un
 BLACK = ("poster", "typography", "logo", "wordmark", "how long", "diagram", "chart", "graph",
          "plot", "schematic", "tree", "battery", "batteries", "icon", "flag", "map",
          "screenshot", "schema", "data structure", "coordinate", "axis")
-POOL_BLACK = ("logo", "icon", "commons-logo", "edit-", "symbol", "flag", "wiki", "button", "stub")
 
 
 def _words(t):
@@ -750,85 +751,148 @@ async def _dl(sess, url, q=85):
         return None
 
 
-async def article_pool(sess, topic, en_img, want=10):
-    titles = []
-    for api, ttl in ((WIKI_API, topic), (EN_WIKI_API, en_img)):
-        if not ttl:
-            continue
-        try:
-            p = {"action": "query", "titles": ttl, "prop": "images", "imlimit": "50", "format": "json"}
-            async with sess.get(api, params=p) as r:
-                d = await r.json(content_type=None)
-            for pg in ((d.get("query") or {}).get("pages") or {}).values():
-                for im in pg.get("images", []):
-                    t = im.get("title", "")
-                    if t.lower().endswith((".jpg", ".jpeg", ".png")):
-                        titles.append(t)
-        except Exception:
-            pass
-    titles = list(dict.fromkeys(titles))[:40]
-    cands = []
-    for i in range(0, len(titles), 20):
-        chunk = titles[i:i + 20]
-        try:
-            p = {"action": "query", "titles": "|".join(chunk), "prop": "imageinfo",
-                 "iiprop": "url|mime|size", "iiurlwidth": "900", "format": "json"}
-            async with sess.get(COMMONS_API, params=p) as r:
-                d = await r.json(content_type=None)
-            for pg in ((d.get("query") or {}).get("pages") or {}).values():
-                ttl = pg.get("title", "")
-                low = ttl.lower()
-                if any(b in low for b in POOL_BLACK):
-                    continue
-                inf = (pg.get("imageinfo") or [{}])[0]
-                if inf.get("mime") not in ("image/jpeg", "image/png") or not _size_ok(inf):
-                    continue
+async def src_commons(sess, qq, bonus=0):
+    res = []
+    qw = _words(qq)
+    if not qw:
+        return res
+    try:
+        p = {"action": "query", "format": "json", "generator": "search", "gsrnamespace": "6",
+             "gsrsearch": "filetype:bitmap " + qq, "gsrlimit": "8", "prop": "imageinfo",
+             "iiprop": "url|mime|size", "iiurlwidth": "900"}
+        async with sess.get(COMMONS_API, params=p) as r:
+            d = await r.json(content_type=None)
+        for pg in ((d.get("query") or {}).get("pages") or {}).values():
+            ttl = pg.get("title", "")
+            if any(b in ttl.lower() for b in BLACK):
+                continue
+            inf = (pg.get("imageinfo") or [{}])[0]
+            if inf.get("mime") not in ("image/jpeg", "image/png") or not _size_ok(inf):
+                continue
+            ex, st = _match(qw, _words(ttl))
+            if ex >= 1 or st >= 2:
                 u = inf.get("thumburl") or inf.get("url")
                 if u:
-                    cands.append((i, u))
-        except Exception:
-            pass
-    cands.sort(key=lambda x: x[0])
-    urls = [u for _, u in cands][:want]
-    if not urls:
-        return []
-    ims = await asyncio.gather(*[asyncio.wait_for(_dl(sess, u, 85), 8) for u in urls], return_exceptions=True)
-    pool, seen = [], set()
-    for im in ims:
-        if isinstance(im, bytes):
-            k = im[:200]
-            if k not in seen:
-                seen.add(k); pool.append(im)
-    return pool
+                    res.append((ex * 10 + st * 5 + bonus, u))
+    except Exception:
+        pass
+    return res
 
 
-async def fetch_commons(sess, queries, q=85):
-    cands = []
-    for qq in queries[:3]:
-        qw = _words(qq)
-        if not qw:
-            continue
-        try:
-            p = {"action": "query", "format": "json", "generator": "search", "gsrnamespace": "6",
-                 "gsrsearch": "filetype:bitmap " + qq, "gsrlimit": "8", "prop": "imageinfo",
-                 "iiprop": "url|mime|size", "iiurlwidth": "900"}
-            async with sess.get(COMMONS_API, params=p) as r:
+async def src_openverse(sess, qq):
+    res = []
+    qw = _words(qq)
+    if not qw:
+        return res
+    try:
+        async with sess.get(OPENVERSE_API, params={"q": qq, "page_size": "12"}) as r:
+            if r.status == 200:
+                for rx in (await r.json(content_type=None)).get("results") or []:
+                    ttl = rx.get("title", "")
+                    if any(b in ttl.lower() for b in BLACK):
+                        continue
+                    ex, st = _match(qw, _words(ttl))
+                    if ex >= 1 or st >= 2:
+                        u = rx.get("url") or ""
+                        if u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                            res.append((ex * 10 + st * 5, u))
+    except Exception:
+        pass
+    return res
+
+
+async def src_flickr(sess, tags):
+    res = []
+    qw = _words(tags)
+    if not qw:
+        return res
+    try:
+        async with sess.get(FLICKR_FEED, params={"tags": ",".join(qw[:3]),
+                                                 "format": "json", "nojsoncallback": "1"}) as r:
+            if r.status == 200:
                 d = await r.json(content_type=None)
-            for pg in ((d.get("query") or {}).get("pages") or {}).values():
-                ttl = pg.get("title", "")
-                low = ttl.lower()
-                if any(b in low for b in BLACK):
-                    continue
-                inf = (pg.get("imageinfo") or [{}])[0]
-                if inf.get("mime") not in ("image/jpeg", "image/png") or not _size_ok(inf):
-                    continue
-                ex, st = _match(qw, _words(ttl))
-                if ex >= 1 or st >= 2:
-                    u = inf.get("thumburl") or inf.get("url")
-                    if u:
-                        cands.append((ex * 10 + st * 5, u))
-        except Exception:
-            pass
+                for it in d.get("items", [])[:10]:
+                    ttl = it.get("title", "")
+                    if any(b in ttl.lower() for b in BLACK):
+                        continue
+                    ex, st = _match(qw, _words(ttl))
+                    if ex >= 1 or st >= 1:
+                        m = (it.get("media") or {}).get("m", "")
+                        if m:
+                            res.append((ex * 10 + st * 5, m.replace("_m.jpg", "_b.jpg")))
+    except Exception:
+        pass
+    return res
+
+
+async def src_wiki_rest(sess, base, word):
+    res = []
+    if not word:
+        return res
+    qw = _words(word)
+    try:
+        u = base.replace("/w/api.php", "") + "/api/rest_v1/page/summary/" + urllib.parse.quote(word.capitalize())
+        async with sess.get(u) as r:
+            if r.status == 200:
+                d = await r.json(content_type=None)
+                th = (d.get("thumbnail") or {}).get("source")
+                ex, st = _match(qw, _words(d.get("title", "")))
+                if th and (ex >= 1 or st >= 1):
+                    res.append((ex * 10 + st * 5 + 6, th))
+    except Exception:
+        pass
+    return res
+
+
+async def src_wiki_pi(sess, base, word):
+    res = []
+    if not word:
+        return res
+    qw = _words(word)
+    try:
+        p = {"action": "query", "format": "json", "generator": "search", "gsrsearch": word,
+             "gsrlimit": "5", "gsrnamespace": "0", "prop": "pageimages",
+             "piprop": "thumbnail", "pithumbsize": "900"}
+        async with sess.get(base, params=p) as r:
+            d = await r.json(content_type=None)
+        for pg in ((d.get("query") or {}).get("pages") or {}).values():
+            ex, st = _match(qw, _words(pg.get("title", "")))
+            if ex >= 1 or st >= 1:
+                u = (pg.get("thumbnail") or {}).get("source", "")
+                if u:
+                    res.append((ex * 10 + st * 5 + 2, u))
+    except Exception:
+        pass
+    return res
+
+
+async def fetch_slide(sess, item, topic):
+    en = re.findall(r"[a-z]{3,}", str(item.get("img") or "").lower())
+    ru = re.findall(r"[а-яё]{4,}", str(item.get("title") or "").lower())
+    qs = []
+    if en:
+        qs.append(" ".join(en[:2])); qs.append(en[0])
+    if ru:
+        qs.append(" ".join(ru[:2])); qs.append(ru[0])
+    jobs = []
+    for qq in qs[:2]:
+        jobs.append(src_commons(sess, qq, 3))
+    if qs:
+        jobs.append(src_openverse(sess, qs[0]))
+    if en:
+        jobs.append(src_flickr(sess, " ".join(en[:3])))
+        jobs.append(src_wiki_rest(sess, EN_WIKI_API, en[0]))
+        jobs.append(src_wiki_pi(sess, EN_WIKI_API, en[0]))
+    if ru:
+        jobs.append(src_wiki_rest(sess, WIKI_API, ru[0]))
+        jobs.append(src_wiki_pi(sess, WIKI_API, ru[0]))
+    if not jobs:
+        return None
+    outs = await asyncio.gather(*[asyncio.wait_for(j, 4) for j in jobs], return_exceptions=True)
+    cands = []
+    for o in outs:
+        if isinstance(o, list):
+            cands.extend(o)
     if not cands:
         return None
     cands.sort(key=lambda x: -x[0])
@@ -839,52 +903,70 @@ async def fetch_commons(sess, queries, q=85):
             seen.add(u); urls.append(u)
         if len(urls) >= 3:
             break
-    ims = await asyncio.gather(*[asyncio.wait_for(_dl(sess, u, q), 8) for u in urls], return_exceptions=True)
+    ims = await asyncio.gather(*[asyncio.wait_for(_dl(sess, u), 5) for u in urls], return_exceptions=True)
     for im in ims:
         if isinstance(im, bytes):
             return im
     return None
 
 
-async def fetch_slide_img(sess, item, topic, pool, q=85):
-    qw = _words(str(item.get("img") or "")) + _words(str(item.get("title") or ""))
-    best = None
-    bs = 0
-    for idx, im in enumerate(pool):
-        ex, st = _match(qw, _words(str(item.get("img") or "")))
-        sc = ex * 10 + st * 5
-        if (ex >= 1 or st >= 2) and sc > bs:
-            bs = sc; best = idx
-    if best is not None:
-        return pool[best]
-    en = re.findall(r"[a-z]{3,}", str(item.get("img") or "").lower())
-    ru = re.findall(r"[а-яё]{4,}", str(item.get("title") or "").lower())
-    qs = []
-    if en:
-        qs.append(" ".join(en[:2])); qs.append(en[0])
-    if ru:
-        qs.append(" ".join(ru[:2])); qs.append(ru[0])
-    return await fetch_commons(sess, qs, q)
-
-
-async def fetch_imgs(slides, topic, pool, limit=10, q=85):
+async def fetch_imgs(slides, topic, limit=10, q=85):
     out = [None] * len(slides)
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8, connect=3), headers=HTTP_HEADERS) as sess:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6, connect=3), headers=HTTP_HEADERS) as sess:
         tasks = []
         idxs = []
         for i, x in enumerate(slides):
             if i >= limit:
                 continue
-            tasks.append(fetch_slide_img(sess, x, topic, pool, q)); idxs.append(i)
+            tasks.append(fetch_slide(sess, x, topic)); idxs.append(i)
         if not tasks:
             return out
         try:
-            res = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=25)
+            res = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=30)
         except asyncio.TimeoutError:
             res = [None] * len(tasks)
         for i, r in zip(idxs, res):
             out[i] = r if isinstance(r, bytes) else None
     return out
+
+
+async def fetch_pool(sess, content, topic, want=8):
+    en = _words(str(content.get("img") or ""))
+    ru = _words(topic)
+    qs = []
+    if en:
+        qs.append(" ".join(en[:2])); qs.append(en[0])
+    if ru:
+        qs.append(" ".join(ru[:2])); qs.append(ru[0])
+    jobs = []
+    for qq in qs[:2]:
+        jobs.append(src_commons(sess, qq, 0))
+        jobs.append(src_openverse(sess, qq))
+    if not jobs:
+        return []
+    outs = await asyncio.gather(*[asyncio.wait_for(j, 4) for j in jobs], return_exceptions=True)
+    cands = []
+    for o in outs:
+        if isinstance(o, list):
+            cands.extend(o)
+    cands.sort(key=lambda x: -x[0])
+    seen = set()
+    urls = []
+    for sc, u in cands:
+        if u not in seen:
+            seen.add(u); urls.append(u)
+        if len(urls) >= want:
+            break
+    if not urls:
+        return []
+    ims = await asyncio.gather(*[asyncio.wait_for(_dl(sess, u), 5) for u in urls], return_exceptions=True)
+    pool, seenb = [], set()
+    for im in ims:
+        if isinstance(im, bytes):
+            k = im[:200]
+            if k not in seenb:
+                seenb.add(k); pool.append(im)
+    return pool
 
 
 # ==================== ГРАФИКА ====================
@@ -1483,7 +1565,7 @@ async def rebuild_and_send(update, context, s):
         await update.effective_chat.send_message("😔 Ошибка: " + str(e)[:200])
 
 
-STAGES = ["🧠 GigaChat пишет текст…", "🖼 Собираю фото из статьи по теме…", "🎨 Подбираю обои под тему…",
+STAGES = ["🧠 GigaChat пишет текст…", "🖼 7 сервисов ищут фото параллельно…", "🎨 Подбираю обои под тему…",
           "📦 Готовлю файл…", "✅ Презентация готова!"]
 
 
@@ -1567,9 +1649,12 @@ async def generate_simple_flow(update, context, s):
             content["chart"] = None
         s.last_content = content
         await stage(status, 1)
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=10, connect=3), headers=HTTP_HEADERS) as sess:
-            pool = await article_pool(sess, s.topic, str(content.get("img") or ""), want=10)
-        imgs = await fetch_imgs(slides, s.topic, pool, limit=min(len(slides), 10), q=85)
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8, connect=3), headers=HTTP_HEADERS) as sess:
+            try:
+                pool = await asyncio.wait_for(fetch_pool(sess, content, s.topic, want=8), 15)
+            except Exception:
+                pool = []
+        imgs = await fetch_imgs(slides, s.topic, limit=min(len(slides), 10), q=85)
         used = set()
         for im in imgs:
             if im:
@@ -1612,7 +1697,7 @@ async def generate_simple_flow(update, context, s):
         secs = int(time.monotonic() - t0)
         words = sum(len(str(b).split()) for x in slides for b in x.get("bullets", []))
         cap = "✅ Готово за " + str(secs) + "с!\n🎨 " + PALETTE_NAMES.get(resolve_style(s), "")
-        cap += " | 🖼 " + str(pics) + " фото по теме"
+        cap += " | 🖼 " + str(pics) + " фото"
         if ph:
             cap += " | 📌 " + str(ph) + " карточек-подробностей"
         cap += " | 📝 " + str(words) + " слов\nv" + VER + " | " + str(total) + " слайдов | "
