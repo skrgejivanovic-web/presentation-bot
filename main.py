@@ -8,6 +8,7 @@ import os
 import re
 import ssl
 import time
+import urllib.parse
 import uuid
 import zlib
 from datetime import datetime
@@ -29,7 +30,7 @@ from telegram.ext import (
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 log = logging.getLogger("presentation-bot")
 
-VER = "32"
+VER = "33"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 GIGACHAT_CLIENT_ID = os.getenv("GIGACHAT_CLIENT_ID", "")
@@ -47,7 +48,8 @@ COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 WIKI_API = "https://ru.wikipedia.org/w/api.php"
 EN_WIKI_API = "https://en.wikipedia.org/w/api.php"
 OPENVERSE_API = "https://api.openverse.org/v1/images/"
-HTTP_HEADERS = {"User-Agent": "presentation-bot/7.0 (telegram bot)"}
+FLICKR_FEED = "https://www.flickr.com/services/feeds/photos_public.gne"
+HTTP_HEADERS = {"User-Agent": "presentation-bot/8.0 (telegram bot)"}
 
 COUNTS = (3, 5, 7, 10, 12, 15)
 
@@ -73,6 +75,9 @@ PALETTE_NAMES = {
     "travel": "✈️ путешествия", "history": "📜 история", "science": "🔬 наука",
     "music": "🎵 музыка", "gaming": "🎮 игры", "fashion": "👗 мода",
     "auto": "🚗 авто", "real_estate": "🏠 недвижимость", "psychology": "🧠 психология",
+    "ocean": "🌊 морская", "sunset": "🌇 закатная", "candy": "🍬 конфетная",
+    "neon": "💚 неоновая", "royal": "👑 королевская", "paper": "📜 бумажная",
+    "mint": "🌿 мятная", "lava": "🌋 лавовая", "coffee": "☕ кофейная", "mono": "⬛ монохром",
 }
 
 PALETTES = {
@@ -97,6 +102,16 @@ PALETTES = {
     "auto": {"bg": RGBColor(0x21, 0x21, 0x21), "panel": RGBColor(0x30, 0x30, 0x30), "accent": RGBColor(0xFF, 0x17, 0x44), "accent2": RGBColor(0xC5, 0x11, 0x62), "text": RGBColor(0xF5, 0xF5, 0xF5), "muted": RGBColor(0xBE, 0xBE, 0xBE)},
     "real_estate": {"bg": RGBColor(0xF1, 0xF8, 0xE9), "panel": RGBColor(0xFF, 0xFF, 0xFF), "accent": RGBColor(0x55, 0x8B, 0x2F), "accent2": RGBColor(0x33, 0x69, 0x1E), "text": RGBColor(0x1B, 0x5E, 0x20), "muted": RGBColor(0x48, 0x7F, 0x38)},
     "psychology": {"bg": RGBColor(0xE3, 0xF2, 0xFD), "panel": RGBColor(0xFF, 0xFF, 0xFF), "accent": RGBColor(0x19, 0x76, 0xD2), "accent2": RGBColor(0x0D, 0x47, 0xA1), "text": RGBColor(0x0D, 0x47, 0xA1), "muted": RGBColor(0x44, 0x75, 0xB6)},
+    "ocean": {"bg": RGBColor(0x04, 0x2A, 0x3C), "panel": RGBColor(0x0A, 0x3A, 0x50), "accent": RGBColor(0x2E, 0xD3, 0xC6), "accent2": RGBColor(0x1F, 0x8A, 0xD8), "text": RGBColor(0xE6, 0xF7, 0xF9), "muted": RGBColor(0x9F, 0xC6, 0xD4)},
+    "sunset": {"bg": RGBColor(0x2B, 0x10, 0x35), "panel": RGBColor(0x3A, 0x1B, 0x47), "accent": RGBColor(0xFF, 0x7A, 0x59), "accent2": RGBColor(0xFF, 0xC9, 0x4D), "text": RGBColor(0xFF, 0xF0, 0xE6), "muted": RGBColor(0xD8, 0xB8, 0xC8)},
+    "candy": {"bg": RGBColor(0xFF, 0xF0, 0xF6), "panel": RGBColor(0xFF, 0xFF, 0xFF), "accent": RGBColor(0xFF, 0x4F, 0x9A), "accent2": RGBColor(0x7A, 0x5C, 0xFF), "text": RGBColor(0x40, 0x20, 0x38), "muted": RGBColor(0x8A, 0x6A, 0x80)},
+    "neon": {"bg": RGBColor(0x0A, 0x0A, 0x12), "panel": RGBColor(0x14, 0x14, 0x22), "accent": RGBColor(0x39, 0xFF, 0x8E), "accent2": RGBColor(0xFF, 0x3D, 0xF0), "text": RGBColor(0xE8, 0xFF, 0xF2), "muted": RGBColor(0x9A, 0xB8, 0xA8)},
+    "royal": {"bg": RGBColor(0x14, 0x10, 0x2A), "panel": RGBColor(0x20, 0x1A, 0x3C), "accent": RGBColor(0xE8, 0xC4, 0x68), "accent2": RGBColor(0x8A, 0x5C, 0xFF), "text": RGBColor(0xF6, 0xF0, 0xE0), "muted": RGBColor(0xC0, 0xB4, 0xD0)},
+    "paper": {"bg": RGBColor(0xF6, 0xF1, 0xE7), "panel": RGBColor(0xFF, 0xFC, 0xF5), "accent": RGBColor(0xB4, 0x55, 0x2D), "accent2": RGBColor(0x4A, 0x6B, 0x57), "text": RGBColor(0x33, 0x2A, 0x20), "muted": RGBColor(0x7A, 0x6E, 0x5E)},
+    "mint": {"bg": RGBColor(0xE8, 0xF7, 0xF0), "panel": RGBColor(0xFF, 0xFF, 0xFF), "accent": RGBColor(0x0E, 0xA5, 0x7A), "accent2": RGBColor(0x0A, 0x7A, 0xB0), "text": RGBColor(0x12, 0x38, 0x2C), "muted": RGBColor(0x4E, 0x70, 0x62)},
+    "lava": {"bg": RGBColor(0x1A, 0x0A, 0x0A), "panel": RGBColor(0x2A, 0x12, 0x12), "accent": RGBColor(0xFF, 0x4D, 0x2E), "accent2": RGBColor(0xFF, 0xB0, 0x2E), "text": RGBColor(0xFF, 0xEC, 0xE6), "muted": RGBColor(0xD0, 0xA8, 0x9C)},
+    "coffee": {"bg": RGBColor(0x2A, 0x1E, 0x16), "panel": RGBColor(0x3A, 0x2C, 0x22), "accent": RGBColor(0xD8, 0x9C, 0x5C), "accent2": RGBColor(0x8A, 0x5C, 0x3C), "text": RGBColor(0xF4, 0xE8, 0xDC), "muted": RGBColor(0xC4, 0xAE, 0x98)},
+    "mono": {"bg": RGBColor(0x10, 0x10, 0x10), "panel": RGBColor(0x1C, 0x1C, 0x1C), "accent": RGBColor(0xF2, 0xF2, 0xF2), "accent2": RGBColor(0x8A, 0x8A, 0x8A), "text": RGBColor(0xFA, 0xFA, 0xFA), "muted": RGBColor(0xB0, 0xB0, 0xB0)},
 }
 
 THEME_FONTS = {
@@ -111,13 +126,19 @@ THEME_FONTS = {
     "gaming": ("Consolas", "Arial"), "fashion": ("Georgia", "Calibri"),
     "auto": ("Impact", "Arial"), "real_estate": ("Georgia", "Calibri"),
     "psychology": ("Georgia", "Calibri"),
+    "ocean": ("Segoe UI", "Calibri"), "sunset": ("Georgia", "Calibri"),
+    "candy": ("Verdana", "Trebuchet MS"), "neon": ("Consolas", "Segoe UI"),
+    "royal": ("Palatino Linotype", "Georgia"), "paper": ("Georgia", "Calibri"),
+    "mint": ("Segoe UI", "Calibri"), "lava": ("Impact", "Arial"),
+    "coffee": ("Georgia", "Calibri"), "mono": ("Segoe UI", "Calibri"),
 }
 
 THEME_RULES = (
+    ("ocean", 2, ("море", "океан", "подвод", "волн", "пляж", "sea", "ocean", "underwater", "beach")),
     ("med", 2, ("медиц", "здоров", "врач", "больн", "лекар", "клиник", "диагност", "пациент", "болезн", "хирург", "health", "medical", "doctor", "hospital")),
     ("food", 2, ("еда", "кулинар", "рецепт", "готов", "приготов", "ужин", "обед", "завтрак", "блюд", "паст", "cook", "dinner", "food", "dish", "pasta")),
     ("space", 2, ("косм", "звезд", "планет", "вселен", "галакт", "ракет", "луна", "марс", "orbit", "rocket", "moon", "mars", "space")),
-    ("nature", 2, ("природ", "экол", "лес", "растен", "животн", "климат", "океан", "forest", "animal", "climate", "nature")),
+    ("nature", 2, ("природ", "экол", "лес", "растен", "животн", "климат", "forest", "animal", "climate", "nature")),
     ("finance", 2, ("финанс", "деньг", "банк", "инвест", "эконом", "бизнес", "прибыл", "акци", "крипт", "budget", "stock", "profit", "finance")),
     ("sport", 2, ("спорт", "футбол", "фитнес", "олимп", "хокке", "баскетбол", "теннис", "match", "fitness", "sport")),
     ("travel", 2, ("путешеств", "туризм", "отпуск", "экскурс", "город", "стран", "travel", "trip", "tourism")),
@@ -131,7 +152,10 @@ THEME_RULES = (
     ("fashion", 2, ("мода", "стиль", "одежд", "бренд", "fashion", "style", "wear")),
     ("music", 2, ("музык", "песн", "концерт", "альбом", "music", "song", "concert")),
     ("art", 2, ("искусство", "искусства", "искусстве", "живопис", "театр", "кино", "скульптур", "галере", "art", "painting", "theatre", "cinema")),
+    ("candy", 2, ("детск", "дети", "игруш", "конфет", "сладост", "kids", "candy", "toy")),
+    ("royal", 2, ("роскош", "премиум", "люкс", "корол", "элегант", "luxury", "royal", "elegant")),
     ("tech", 1, ("техно", "робот", "программ", "нейросет", "искусственн", "интеллект", "компьютер", "интернет", "цифров", "ии", "ai", "computer", "digital", "code", "robot")),
+    ("neon", 1, ("кибер", "неон", "cyber", "neon")),
 )
 
 
@@ -149,7 +173,7 @@ def auto_style(topic):
             best, bs, bt = theme, sc, tier
     if best:
         return best
-    pool = ("dark", "light", "color", "space", "tech", "nature")
+    pool = ("dark", "light", "color", "space", "tech", "nature", "ocean", "sunset", "mono", "coffee")
     return pool[zlib.crc32((topic or "").encode("utf-8")) % len(pool)]
 
 
@@ -199,14 +223,20 @@ def settings_keyboard(s):
     for row in (COUNTS[:3], COUNTS[3:]):
         rows.append([InlineKeyboardButton(mark(s.count == n, str(n)), callback_data="n:" + str(n)) for n in row])
     rows.append([
-        InlineKeyboardButton(mark(s.lang == "ru", "🇷🇺 Русский"), callback_data="lang:ru"),
+        InlineKeyboardButton(mark(s.lang == "ru", "🇷 Русский"), callback_data="lang:ru"),
         InlineKeyboardButton(mark(s.lang == "en", "🇬🇧 English"), callback_data="lang:en"),
     ])
     rows.append([
         InlineKeyboardButton(mark(s.style == "auto", "🪄 Авто"), callback_data="style:auto"),
         InlineKeyboardButton(mark(s.style == "dark", "🌙 Тёмная"), callback_data="style:dark"),
-        InlineKeyboardButton(mark(s.style == "light", "☀️ Светлая"), callback_data="style:light"),
-        InlineKeyboardButton(mark(s.style == "color", "🎨 Яркая"), callback_data="style:color"),
+        InlineKeyboardButton(mark(s.style == "ocean", "🌊 Морская"), callback_data="style:ocean"),
+        InlineKeyboardButton(mark(s.style == "sunset", "🌇 Закат"), callback_data="style:sunset"),
+    ])
+    rows.append([
+        InlineKeyboardButton(mark(s.style == "royal", "👑 Royal"), callback_data="style:royal"),
+        InlineKeyboardButton(mark(s.style == "neon", "💚 Неон"), callback_data="style:neon"),
+        InlineKeyboardButton(mark(s.style == "paper", "📜 Бумага"), callback_data="style:paper"),
+        InlineKeyboardButton(mark(s.style == "mono", "⬛ Моно"), callback_data="style:mono"),
     ])
     if s.history:
         hr = []
@@ -236,9 +266,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     sessions[update.effective_user.id] = Session()
     st = "✅ Ключи GigaChat на месте. Проверка: /status" if GIGACHAT_AUTH_KEY else "⚠️ Ключи GigaChat не найдены!"
     await update.message.reply_text(
-        "Привет! Я делаю презентации .pptx строго по твоему запросу — даже по самому безумному.\n\n"
+        "Привет! Я делаю презентации .pptx строго по твоему запросу.\n\n"
         "• Короткое сообщение = тема\n• Длинный текст (220+ символов) = презентация по нему\n"
-        "• Число слайдов = точное количество страниц\n• Фото и диаграммы — по теме слайда\n\n"
+        "• 31 тема, 35 фонов, кольцевые диаграммы, точные фото\n\n"
         + st + "\n\n(версия " + VER + ")")
 
 
@@ -360,46 +390,44 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await q.answer(); await generate_simple_flow(update, context, s)
 
 
-PROMPT_TEMPLATE = """You are a professional presentation designer and expert content writer.
-Return ONLY valid JSON, no markdown fences, no explanations outside JSON.
+PROMPT_TEMPLATE = """You are a professional presentation designer and expert storyteller.
+Return ONLY valid JSON, no markdown fences.
 
-THE USER'S REQUEST (build the presentation EXACTLY about this):
+THE USER'S REQUEST (build EXACTLY about this):
 "__TOPIC__"
 
-JSON structure:
+JSON:
 {
-  "title": "clean title preserving the EXACT meaning of the request",
+  "title": "clean title preserving exact meaning",
   "subtitle": "one catchy phrase",
-  "img": "3-5 ENGLISH words describing a concrete visual scene for the title slide",
-  "intro": "2-3 engaging sentences",
-  "slides": [ EXACTLY __COUNT__ objects, each:
+  "img": "3-5 ENGLISH words, concrete visual scene for title",
+  "intro": "2-3 vivid engaging sentences",
+  "slides": [ EXACTLY __COUNT__ objects:
     {
-      "title": "2-5 words, SPECIFIC to this topic",
-      "lead": "ONE compelling sentence",
-      "img": "the EXACT English name of the visual subject of THIS slide (the dish/object/scene itself), 3-6 words; for fictional topics describe a plausible scene",
-      "bullets": ["exactly 4 strings, 10-18 words, REAL or plausibly invented facts strictly about THIS slide's subject"],
+      "title": "2-5 words SPECIFIC",
+      "lead": "ONE compelling hook sentence",
+      "img": "EXACT English name of the visual subject of THIS slide, 3-6 words",
+      "bullets": ["exactly 5 strings, 12-20 words each, concrete facts/numbers/examples about THIS slide"],
+      "story": "1-2 vivid sentences adding a memorable detail or mini-scene about this slide",
       "scheme": ["exactly 3 strings, 3-7 words, logical steps"],
       "fact": "one surprising fact, max 20 words",
-      "speaker_notes": "2-3 sentences"
+      "takeaway": "one-line conclusion of this slide, max 14 words",
+      "speaker_notes": "3-4 sentences coaching the presenter"
     }
   ],
-  "stats": [3 objects: "value" MUST include a unit or % inside the string (e.g. "50%", "320 kg", "24 people"), "label" explains what it measures],
-  "chart": {
-    "title": "specific chart title naming the subject, e.g. 'Share of dinner ideas by cooking time'",
-    "type": "pie or bar",
-    "data": [4-6 objects with concrete "label" (category names from the topic) and numeric "value"],
-    "chart_note": "one sentence explaining WHAT the chart measures and that values are illustrative estimates"
-  },
+  "stats": [3 objects: "value" includes unit or % in __LANG__ (e.g. "50%", "320 кг"), "label" explains],
+  "chart": {"title": "specific subject title", "type": "pie or bar",
+            "data": [4-6 objects concrete "label" + numeric "value"],
+            "chart_note": "one sentence: what is measured, values are illustrative estimates"},
+  "takeaways": ["3 short final key messages, max 10 words each"],
   "conclusion": "2-3 closing sentences"
 }
 
 RULES:
-1. Everything strictly in __LANG__ (except img fields which are English).
-2. Cover the request precisely; questions get concrete answers.
-3. If the topic is absurd, fictional or humorous: still build the whole presentation ABOUT EXACTLY this topic, inventing consistent playful details. NEVER substitute another real topic.
-4. Titles SPECIFIC, never generic like 'Main part'.
-5. Bullets and chart labels must relate to the SAME subject the slide text talks about.
-6. EXACTLY __COUNT__ slides."""
+1. All text in __LANG__ (img fields English). Units inside stats values also in __LANG__.
+2. Absurd/fictional topics: invent consistent playful details ABOUT EXACTLY the topic, never substitute.
+3. Titles specific; bullets concrete; story adds colour; takeaway sums the slide.
+4. EXACTLY __COUNT__ slides."""
 
 
 def extract_json(text):
@@ -478,13 +506,13 @@ def _prio(av):
 async def ask_gigachat(prompt):
     token = await get_gigachat_access_token()
     cands = _prio(await get_available_models(token))
-    msgs = [{"role": "system", "content": "Expert presentation writer. Valid JSON only. Follow topic exactly, even absurd ones."},
+    msgs = [{"role": "system", "content": "Expert presentation storyteller. Valid JSON only. Follow topic exactly."},
             {"role": "user", "content": prompt}]
     last = "no models"
     for model in cands:
-        pay = {"model": model, "messages": msgs, "temperature": 0.4, "max_tokens": 4500}
+        pay = {"model": model, "messages": msgs, "temperature": 0.5, "max_tokens": 6000}
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as sess:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=150)) as sess:
                 async with sess.post(GIGACHAT_API_BASE + "/chat/completions", json=pay,
                                      headers={"Authorization": "Bearer " + token,
                                               "Content-Type": "application/json"}, ssl=GIGACHAT_SSL) as r:
@@ -525,9 +553,6 @@ async def ask_ai_multi(s):
             if not isinstance(sl, list) or not sl:
                 continue
             c["_model"] = model
-            ch = c.get("chart")
-            if isinstance(ch, dict) and not ch.get("chart_note"):
-                ch["chart_note"] = ""
             if len(sl) >= ai_count:
                 return c
             best = c
@@ -560,7 +585,7 @@ async def wiki_fallback(s):
     pg = list(pages.values())[0]
     art = pg.get("title", s.topic)
     if not _sig_overlap(art, s.topic):
-        raise ValueError("wiki article irrelevant: " + art)
+        raise ValueError("wiki irrelevant: " + art)
     ext = (pg.get("extract") or "").strip()
     thumb = (pg.get("thumbnail") or {}).get("source")
     sents = [x.strip() for x in re.split(r"(?<=[.!?])\s+", ext) if x.strip()]
@@ -578,12 +603,12 @@ async def wiki_fallback(s):
                 st.append(t); sb.append(b)
         for i in range(min(s.count, len(st), 12)):
             ss = [x.strip() for x in re.split(r"(?<=[.!?])\s+", sb[i]) if x.strip()]
-            bl = [x for x in ss if 25 < len(x) < 210][:4]
-            if len(bl) < 2:
-                bl += [x for x in good if x not in bl][:2 - len(bl)]
+            bl = [x for x in ss if 25 < len(x) < 210][:5]
+            if len(bl) < 3:
+                bl += [x for x in good if x not in bl][:3 - len(bl)]
             slides.append({"title": st[i][:70], "lead": bl[0][:140] if bl else st[i],
-                           "img": art + " " + st[i], "bullets": bl[:4],
-                           "scheme": [b[:50] for b in bl[:3]], "fact": "",
+                           "img": art + " " + st[i], "bullets": bl[:5], "story": bl[1][:140] if len(bl) > 1 else "",
+                           "scheme": [b[:50] for b in bl[:3]], "fact": "", "takeaway": st[i][:60],
                            "speaker_notes": "Раздел «" + st[i] + "»."})
     if len(slides) < 3:
         slides = []
@@ -593,16 +618,17 @@ async def wiki_fallback(s):
                   "Сравнение", "Экономика", "Перспективы", "Итоги"]
         for i in range(min(s.count, max(3, len(good) // chunk))):
             part = good[i * chunk:(i + 1) * chunk]
-            bl = [x for x in part if 25 < len(x) < 210][:4]
-            if len(bl) < 2:
-                bl += [x for x in good if x not in bl][:2 - len(bl)]
+            bl = [x for x in part if 25 < len(x) < 210][:5]
+            if len(bl) < 3:
+                bl += [x for x in good if x not in bl][:3 - len(bl)]
             t = titles[i] if i < len(titles) else "Аспект " + str(i + 1)
             slides.append({"title": t, "lead": bl[0][:140] if bl else t, "img": art + " " + t,
-                           "bullets": bl[:4], "scheme": [b[:50] for b in bl[:3]], "fact": "",
+                           "bullets": bl[:5], "story": bl[1][:140] if len(bl) > 1 else "",
+                           "scheme": [b[:50] for b in bl[:3]], "fact": "", "takeaway": t,
                            "speaker_notes": "Тема «" + t + "»."})
     return {"title": s.topic, "subtitle": "По материалам открытых источников", "img": art,
             "intro": "Обзор по запросу «" + s.topic + "».", "slides": slides,
-            "stats": [], "chart": None,
+            "stats": [], "chart": None, "takeaways": [],
             "conclusion": "Мы рассмотрели основные стороны запроса «" + s.topic + "»."}, thumb
 
 
@@ -621,7 +647,6 @@ def prepare_image(raw, w=900, h=600, q=85):
     return o.getvalue()
 
 
-# ===== ПОИСК КАРТИНОК v3: оценка совпадения и выбор лучшего кандидата =====
 def _ptoks(t):
     return [x[:5] for x in re.findall(r"[a-zа-яё]{3,}", (t or "").lower())]
 
@@ -652,6 +677,9 @@ def _size_ok(inf):
     return 0.55 <= rat <= 2.2
 
 
+POSTER_WORDS = ("poster", "typography", "logo", "sign", "text", "how long", "banner", "wordmark")
+
+
 async def _dl(sess, url, q=85):
     try:
         async with sess.get(url) as r:
@@ -673,7 +701,7 @@ async def fetch_img(query, ru_title=None, q=85):
     rt = _ptoks(ru_title) if ru_title else []
     qwords = re.findall(r"[a-z]{3,}", (query or "").lower())
     cands = []
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8, connect=3), headers=HTTP_HEADERS) as sess:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=9, connect=3), headers=HTTP_HEADERS) as sess:
         searches = []
         if qwords:
             searches.append(("filetype:bitmap " + " ".join("intitle:" + t for t in qwords[:3]), 3))
@@ -687,16 +715,33 @@ async def fetch_img(query, ru_title=None, q=85):
                 async with sess.get(COMMONS_API, params=p) as r:
                     d = await r.json(content_type=None)
                 for pg in ((d.get("query") or {}).get("pages") or {}).values():
+                    ttl = pg.get("title", "")
+                    if any(w in ttl.lower() for w in POSTER_WORDS):
+                        continue
                     inf = (pg.get("imageinfo") or [{}])[0]
                     if inf.get("mime") not in ("image/jpeg", "image/png") or not _size_ok(inf):
                         continue
-                    hits, first = _img_score(qt, _ptoks(pg.get("title", "")))
+                    hits, first = _img_score(qt, _ptoks(ttl))
                     if _img_ok(qt, hits, first):
                         u = inf.get("thumburl") or inf.get("url")
                         if u:
                             cands.append((hits * 10 + bonus, u))
             except Exception:
                 continue
+        for base, ttl, qt_use in ((EN_WIKI_API, query, qt), (WIKI_API, ru_title, rt)):
+            if not ttl:
+                continue
+            try:
+                u = base.replace("/w/api.php", "") + "/api/rest_v1/page/summary/" + urllib.parse.quote(ttl.replace(" ", "_"))
+                async with sess.get(u) as r:
+                    if r.status == 200:
+                        d = await r.json(content_type=None)
+                        th = (d.get("thumbnail") or {}).get("source")
+                        hits, first = _img_score(qt_use, _ptoks(d.get("title", "")))
+                        if th and first and hits >= 1:
+                            cands.append((hits * 10 + 6, th))
+            except Exception:
+                pass
         try:
             p = {"action": "query", "format": "json", "generator": "search", "gsrsearch": query,
                  "gsrlimit": "5", "gsrnamespace": "0", "prop": "pageimages",
@@ -730,23 +775,42 @@ async def fetch_img(query, ru_title=None, q=85):
             async with sess.get(OPENVERSE_API, params={"q": query, "page_size": "8"}) as r:
                 if r.status == 200:
                     for res in (await r.json(content_type=None)).get("results") or []:
-                        hits, first = _img_score(qt, _ptoks(res.get("title", "")))
+                        ttl = res.get("title", "")
+                        if any(w in ttl.lower() for w in POSTER_WORDS):
+                            continue
+                        hits, first = _img_score(qt, _ptoks(ttl))
                         if _img_ok(qt, hits, first):
                             u = res.get("url") or ""
                             if u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
                                 cands.append((hits * 10, u))
         except Exception:
             pass
+        if qwords:
+            try:
+                async with sess.get(FLICKR_FEED, params={"tags": ",".join(qwords[:3]),
+                                                         "format": "json", "nojsoncallback": "1"}) as r:
+                    if r.status == 200:
+                        d = await r.json(content_type=None)
+                        for it in d.get("items", [])[:8]:
+                            ttl = it.get("title", "")
+                            if any(w in ttl.lower() for w in POSTER_WORDS):
+                                continue
+                            hits, first = _img_score(qt, _ptoks(ttl))
+                            if _img_ok(qt, hits, first):
+                                m = (it.get("media") or {}).get("m", "")
+                                if m:
+                                    cands.append((hits * 10 + 2, m.replace("_m.jpg", "_b.jpg")))
+            except Exception:
+                pass
     if not cands:
-        log.info("img NONE for %s -> placeholder", query)
+        log.info("img NONE for %s -> abstract", query)
         return None
     cands.sort(key=lambda x: -x[0])
     seen = set()
-    for score, u in cands[:4]:
+    for score, u in cands[:5]:
         if u in seen:
             continue
         seen.add(u)
-        im = await _dl(sess, u, q) if False else None
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8), headers=HTTP_HEADERS) as s2:
             im = await _dl(s2, u, q)
         if im:
@@ -766,61 +830,12 @@ async def fetch_imgs(queries, ru_titles=None, limit=10, q=85):
     if not tasks:
         return out
     try:
-        res = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=30)
+        res = await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=35)
     except asyncio.TimeoutError:
         res = [None] * len(tasks)
     for i, r in zip(idxs, res):
         out[i] = None if isinstance(r, BaseException) else r
     return out
-
-
-EMOJI_MAP = (
-    (("паст", "pasta", "спагет", "лапш"), "🍝"),
-    (("куриц", "chicken", "птиц"), "🍗"),
-    (("говядин", "beef", "стейк", "мяс", "wellington"), "🥩"),
-    (("гриб", "mushroom"), "🍄"),
-    (("рыб", "fish", "лосос", "salmon"), "🐟"),
-    (("салат", "salad"), "🥗"),
-    (("суп", "soup", "борщ"), "🍲"),
-    (("торт", "десерт", "cake", "dessert", "пирог"), "🍰"),
-    (("кофе", "coffee"), "☕"),
-    (("пицц", "pizza"), "🍕"),
-    (("рис", "rice"), "🍚"),
-    (("яйц", "egg", "омлет"), "🍳"),
-    (("овощ", "vegetable", "броккол"), "🥦"),
-    (("фрукт", "fruit", "яблок"), "🍎"),
-    (("сыр", "cheese", "пармезан"), "🧀"),
-    (("хлеб", "bread", "выпечк"), "🍞"),
-    (("вино", "wine"), "🍷"),
-    (("ужин", "обед", "завтрак", "dinner", "cook", "рецепт", "блюд"), "🍽️"),
-    (("врач", "медиц", "doctor", "hospital", "клиник"), "🩺"),
-    (("робот", "robot", "нейросет", "интеллект", "ai"), "🤖"),
-    (("косм", "space", "ракет", "планет", "марс"), "🚀"),
-    (("слон", "elephant"), "🐘"),
-    (("деньг", "финанс", "банк", "money", "finance"), "💰"),
-    (("спорт", "футбол", "sport"), "⚽"),
-    (("путешеств", "travel", "туризм"), "✈️"),
-    (("истор", "history", "древн"), "🏛️"),
-    (("наук", "science", "физик", "хим"), "🔬"),
-    (("музык", "music"), "🎵"),
-    (("игр", "game"), "🎮"),
-    (("авто", "car", "машин"), "🚗"),
-    (("дом", "house", "недвижим"), "🏠"),
-    (("мозг", "brain", "психолог"), "🧠"),
-    (("школ", "school", "учеб", "образован"), "🎓"),
-    (("природ", "nature", "лес", "экол"), "🌿"),
-    (("искусств", "art", "живопис"), "🎨"),
-    (("теплиц", "урожай", "растен"), "🌱"),
-)
-
-
-def pick_emoji(text):
-    low = (text or "").lower()
-    for kws, em in EMOJI_MAP:
-        for kw in kws:
-            if kw in low:
-                return em
-    return "📌"
 
 
 # ==================== ГРАФИКА ====================
@@ -853,7 +868,7 @@ def deco(sl, sh, x, y, w, h, c, a=None, rot=0):
     return sp
 
 
-BG_COUNT = 23
+BG_COUNT = 35
 
 
 def draw_bg(sl, pal, v):
@@ -938,9 +953,44 @@ def draw_bg(sl, pal, v):
                           (12.7, 3.0, 0.22), (0.5, 4.0, 0.24), (6.0, 7.0, 0.26)):
             deco(sl, ST, x, y, s, s, a, 45)
         deco(sl, DN, -1.2, 4.6, 3.6, 3.6, a2, 26)
-    else:
+    elif v == 22:
         deco(sl, PA, -0.6, 5.6, 3.4, 0.9, a, 30); deco(sl, PA, -0.2, 6.5, 3.4, 0.9, a2, 24)
         deco(sl, PA, 0.2, 4.7, 3.4, 0.9, a, 18)
+    elif v == 23:
+        for i in range(6):
+            deco(sl, R, 10.8, -1.0 + i * 0.5, 5, 0.12, a, 30 - i * 4, 25)
+    elif v == 24:
+        for i in range(4):
+            deco(sl, RR, 0.5 + i * 0.4, 6.3 + i * 0.28, 8 - i * 1.2, 0.14, a if i % 2 else a2, 30)
+    elif v == 25:
+        deco(sl, DN, 9.8, 2.2, 4.6, 4.6, a, 22); deco(sl, DN, 10.6, 3.0, 3.0, 3.0, a2, 26)
+        deco(sl, O, 12.0, 4.4, 0.5, 0.5, a, 50)
+    elif v == 26:
+        for r in range(6):
+            for c in range(4):
+                deco(sl, O, 9.6 + c * 0.9, 0.6 + r * 1.1, 0.1, 0.1, a, 40)
+    elif v == 27:
+        deco(sl, RT, 10.4, 4.6, 3.4, 3.4, a, 26, 180); deco(sl, RT, 11.2, 5.4, 2.6, 2.6, a2, 30, 180)
+        deco(sl, RT, 12.0, 6.2, 1.8, 1.8, a, 34, 180)
+    elif v == 28:
+        deco(sl, RR, 10.9, 0.7, 2.2, 1.4, a, 22, -8); deco(sl, RR, 11.4, 2.4, 1.8, 1.2, a2, 26, 6)
+        deco(sl, RR, 10.6, 4.0, 2.4, 1.5, a, 18, -4)
+    elif v == 29:
+        deco(sl, DN, 8.9, 1.6, 5.0, 5.0, a, 18); deco(sl, O, 13.2, 3.9, 0.45, 0.45, a2, 55)
+        deco(sl, O, 8.7, 3.9, 0.35, 0.35, a, 55); deco(sl, O, 11.2, 1.4, 0.3, 0.3, a2, 45)
+    elif v == 30:
+        for i in range(6):
+            deco(sl, CH, 0.6 + i * 2.1, 6.7, 1.6, 0.5, a if i % 2 else a2, 26)
+    elif v == 31:
+        deco(sl, R, 12.3, 0, 1.033, 7.5, a, 14); deco(sl, R, 12.0, 0, 0.12, 7.5, a2, 30)
+    elif v == 32:
+        for (x, y) in ((1.0, 0.6), (3.4, 0.4), (12.3, 0.8), (12.7, 3.2), (0.5, 4.2), (2.0, 6.9), (7.0, 7.0), (12.5, 6.6)):
+            deco(sl, R, x, y + 0.11, 0.34, 0.12, a, 45)
+            deco(sl, R, x + 0.11, y, 0.12, 0.34, a, 45)
+    elif v == 33:
+        deco(sl, DN, -2.4, -2.4, 5, 5, a, 20); deco(sl, DN, 10.7, 4.9, 5, 5, a2, 20)
+    else:
+        deco(sl, PA, 9.6, -0.6, 4.4, 1.2, a, 26); deco(sl, PA, -0.8, 6.4, 4.4, 1.2, a2, 26)
 
 
 def est_lines(t, w, sz, f=0.52):
@@ -949,12 +999,12 @@ def est_lines(t, w, sz, f=0.52):
 
 
 def fit_bullets(bl, w, zh):
-    for sz in (18, 17, 16, 15, 14, 13, 12):
-        tot = sum(est_lines(b, w, sz) * sz * 1.30 / 72 for b in bl)
-        tot += max(0, len(bl) - 1) * 8 / 72
+    for sz in (17, 16, 15, 14, 13, 12, 11):
+        tot = sum(est_lines(b, w, sz) * sz * 1.28 / 72 for b in bl)
+        tot += max(0, len(bl) - 1) * 7 / 72
         if tot <= zh:
             return sz
-    return 12
+    return 11
 
 
 def add_rect(sl, x, y, w, h, c, sh=MSO_SHAPE.RECTANGLE):
@@ -1009,7 +1059,7 @@ def fmt_val(v):
     return str(int(v)) if abs(v - int(v)) < 0.01 else "{:.1f}".format(v)
 
 
-def clean_bullets(raw, lim=4):
+def clean_bullets(raw, lim=5):
     out = []
     for b in raw or []:
         t = str(b).strip().strip('"\'«»`·—– ')
@@ -1078,11 +1128,19 @@ def plan_layout(content, s):
 
 
 def footer(sl, pal, num, total, ds):
+    add_rect(sl, 0, 7.42, 13.333 * (num / max(total, 1)), 0.08, pal["accent"])
     add_rr(sl, 0.45, 7.02, 2.1, 0.34, pal["panel"], a=80)
     add_tb(sl, 0.55, 7.06, 1.9, 0.26, "📅 " + ds, 10, pal["muted"], font=pal["bfont"])
     add_rr(sl, 11.75, 7.02, 1.45, 0.34, pal["panel"], a=80)
     add_tb(sl, 11.8, 7.06, 1.35, 0.26, str(num) + " / " + str(total), 10, pal["muted"],
            al=PP_ALIGN.RIGHT, font=pal["bfont"])
+
+
+def add_abstract_visual(sl, pal, x, y, w, h):
+    add_rr(sl, x, y, w, h, mix(pal["accent"], pal["bg"], 0.75))
+    deco(sl, MSO_SHAPE.OVAL, x + w * 0.45, y - h * 0.2, w * 0.8, w * 0.8, pal["accent"], 35)
+    deco(sl, MSO_SHAPE.OVAL, x - w * 0.3, y + h * 0.5, w * 0.7, w * 0.7, pal["accent2"], 30)
+    deco(sl, MSO_SHAPE.DONUT, x + w * 0.2, y + h * 0.25, w * 0.5, w * 0.5, pal["text"], 12)
 
 
 def add_title(prs, content, pal, s, img, ds, variant, total):
@@ -1105,8 +1163,6 @@ def add_title(prs, content, pal, s, img, ds, variant, total):
         add_rect(sl, 8.14, 0.94, 4.72, 5.32, pal["accent"])
         sl.shapes.add_picture(io.BytesIO(img), Inches(8.2), Inches(1.0), width=Inches(4.6), height=Inches(5.2))
     else:
-        add_tb(sl, 0.9, 0.5, 11.5, 1.0, pick_emoji(title + " " + s.topic), 44,
-               pal["text"], al=PP_ALIGN.CENTER)
         ts = fit_fs(title, 11.5, 170, 54, 30)
         add_tb(sl, 0.9, 1.7, 11.5, 2.8, title, ts, pal["text"], True, al=PP_ALIGN.CENTER, font=pal["hfont"], ls=1.1)
         add_rect(sl, 5.0, 4.6, 3.3, 0.08, pal["accent"])
@@ -1122,25 +1178,16 @@ def add_title(prs, content, pal, s, img, ds, variant, total):
     footer(sl, pal, 1, total, ds)
 
 
-def add_visual_placeholder(sl, pal, x, y, w, h, title, img_query, lead):
-    add_rr(sl, x, y, w, h, pal["panel"], pal["accent"], Pt(1.5))
-    em = pick_emoji(str(title) + " " + str(img_query) + " " + str(lead))
-    add_tb(sl, x, y + h * 0.14, w, h * 0.45, em, 62, pal["text"], al=PP_ALIGN.CENTER)
-    add_tb(sl, x + 0.15, y + h * 0.62, w - 0.3, h * 0.2, trunc(title, 26), 12, pal["muted"],
-           al=PP_ALIGN.CENTER, font=pal["bfont"])
-    add_tb(sl, x + 0.15, y + h * 0.82, w - 0.3, h * 0.16, "иллюстрация темы слайда", 10,
-           mix(pal["muted"], pal["bg"], 0.3), al=PP_ALIGN.CENTER, ital=True, font=pal["bfont"])
-
-
 def add_content(prs, item, pal, num, total, img, ds, variant):
     sl = prs.slides.add_slide(prs.slide_layouts[6])
     set_bg(sl, pal["bg"]); draw_bg(sl, pal, variant)
     title = str(item.get("title") or ("Слайд " + str(num)))
     lead = trunc(str(item.get("lead") or ""), 150)
-    fact = trunc(str(item.get("fact") or ""), 150)
-    bullets = clean_bullets(item.get("bullets"), 4)
+    story = trunc(str(item.get("story") or ""), 110)
+    fact = trunc(str(item.get("fact") or item.get("takeaway") or ""), 150)
+    bullets = clean_bullets(item.get("bullets"), 5)
     scheme = [trunc(str(x).strip(), 38) for x in (item.get("scheme") or [])
-              if len(str(x).strip()) >= 5 and not str(x).strip().startswith("Шаг")][:4]
+              if len(str(x).strip()) >= 5 and not str(x).strip().startswith("Шаг")][:3]
     hb = sl.shapes.add_textbox(Inches(0.5), Inches(0.22), Inches(12.5), Inches(0.9))
     htf = hb.text_frame; htf.word_wrap = True
     hp = htf.paragraphs[0]
@@ -1154,17 +1201,17 @@ def add_content(prs, item, pal, num, total, img, ds, variant):
         add_tb(sl, 0.55, 1.30, 12.2, lead_h + 0.05, lead, 16, pal["muted"], ital=True, font=pal["bfont"])
     body_y = 1.30 + lead_h + (0.14 if lead else 0.0)
     has_scheme = len(scheme) >= 2
-    scheme_y = 5.9 if has_scheme else None
+    scheme_y = 6.05 if has_scheme else None
     fact_h = (est_lines(fact, 11.9, 13) * 13 * 1.3 / 72 + 0.18) if fact else 0
     if has_scheme:
-        fact_y = (scheme_y - 0.14 - fact_h) if fact else None
-        zone_end = (fact_y - 0.14) if fact else (scheme_y - 0.16)
+        fact_y = (scheme_y - 0.12 - fact_h) if fact else None
+        zone_end = (fact_y - 0.12) if fact else (scheme_y - 0.14)
     else:
         fact_y = 5.9 if fact else None
         zone_end = 5.74 if fact else 6.9
     zone_h = max(1.2, zone_end - body_y)
     bw = 7.9
-    cap = int(bw * 72 / (12 * 0.52)) * 2
+    cap = int(bw * 72 / (11 * 0.52)) * 2
     bullets = [trunc(b, cap) for b in bullets]
     bsz = fit_bullets(bullets, bw, zone_h)
     if bullets:
@@ -1172,39 +1219,41 @@ def add_content(prs, item, pal, num, total, img, ds, variant):
         tf = tb.text_frame; tf.word_wrap = True
         for i, b in enumerate(bullets):
             p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
-            p.space_after = Pt(8); p.line_spacing = 1.25
+            p.space_after = Pt(7); p.line_spacing = 1.22
             ra = p.add_run(); ra.text = "▸ "
             ra.font.size = Pt(bsz); ra.font.bold = True; ra.font.color.rgb = pal["accent"]; ra.font.name = pal["bfont"]
             rb = p.add_run(); rb.text = b
             rb.font.size = Pt(bsz); rb.font.color.rgb = pal["text"]; rb.font.name = pal["bfont"]
-    ih = min(2.9, zone_h - 0.05)
+    ih = min(2.6, zone_h - 0.55)
     if img:
         add_rect(sl, 8.73, body_y - 0.05, 4.1, ih + 0.1, pal["panel"])
         add_rect(sl, 8.75, body_y - 0.03, 4.06, ih + 0.06, pal["accent"])
         sl.shapes.add_picture(io.BytesIO(img), Inches(8.78), Inches(body_y), width=Inches(4.0), height=Inches(ih))
     else:
-        add_visual_placeholder(sl, pal, 8.78, body_y, 4.0, ih, title, item.get("img", ""), item.get("lead", ""))
+        add_abstract_visual(sl, pal, 8.78, body_y, 4.0, ih)
+    if story:
+        add_tb(sl, 8.78, body_y + ih + 0.1, 4.0, 0.45, story, 10, pal["muted"], ital=True, font=pal["bfont"], ls=1.1)
     if fact and fact_y is not None:
         add_rr(sl, 0.5, fact_y, 12.3, fact_h, pal["panel"], pal["accent2"], Pt(1.2))
         add_rect(sl, 0.5, fact_y, 0.09, fact_h, pal["accent"])
-        add_tb(sl, 0.75, fact_y + 0.08, 11.9, fact_h - 0.12, "💡 " + fact, 13, pal["text"], ital=True, font=pal["bfont"])
+        add_tb(sl, 0.75, fact_y + 0.08, 11.9, fact_h - 0.12, "🎯 " + fact, 13, pal["text"], ital=True, font=pal["bfont"])
     if has_scheme:
         n = len(scheme)
-        bw2, gap, aw = 2.6, 0.5, 0.35
+        bw2, gap, aw = 3.4, 0.5, 0.35
         tw = n * bw2 + (n - 1) * (gap + aw)
         sx = (13.333 - tw) / 2
         for i, step in enumerate(scheme):
             bx = sx + i * (bw2 + gap + aw)
-            box = add_rr(sl, bx, scheme_y, bw2, 1.05, pal["panel"], pal["accent"], Pt(1.5))
+            box = add_rr(sl, bx, scheme_y, bw2, 0.95, pal["panel"], pal["accent"], Pt(1.5))
             btf = box.text_frame; btf.word_wrap = True; btf.vertical_anchor = MSO_ANCHOR.MIDDLE
             btf.margin_left = Inches(0.1); btf.margin_right = Inches(0.1)
             pn = btf.paragraphs[0]; rn = pn.add_run(); rn.text = str(i + 1) + ". "
             rn.font.size = Pt(13); rn.font.bold = True; rn.font.color.rgb = pal["accent"]; rn.font.name = pal["bfont"]
-            p2 = btf.add_paragraph(); rt = p2.add_run(); rt.text = step
+            rt = pn.add_run(); rt.text = step
             rt.font.size = Pt(12.5); rt.font.bold = True; rt.font.color.rgb = pal["text"]; rt.font.name = pal["bfont"]
-            p2.alignment = PP_ALIGN.CENTER
+            pn.alignment = PP_ALIGN.CENTER
             if i < n - 1:
-                add_rect(sl, bx + bw2 + 0.05, scheme_y + 0.4, aw, 0.25, pal["accent"], MSO_SHAPE.RIGHT_ARROW)
+                add_rect(sl, bx + bw2 + 0.05, scheme_y + 0.35, aw, 0.25, pal["accent"], MSO_SHAPE.RIGHT_ARROW)
     footer(sl, pal, num, total, ds)
     sl.notes_slide.notes_text_frame.text = str(item.get("speaker_notes") or title)
 
@@ -1214,7 +1263,7 @@ def add_stats(prs, stats, pal, num, total, ds, variant):
     set_bg(sl, pal["bg"]); draw_bg(sl, pal, variant)
     add_tb(sl, 0.6, 0.3, 12.1, 0.8, "Ключевые цифры", 36, pal["text"], True, font=pal["hfont"])
     add_rect(sl, 0.62, 1.15, 2.4, 0.06, pal["accent"])
-    add_tb(sl, 0.62, 1.28, 12.0, 0.4, "Все значения — с единицами измерения, как их дал автор контента",
+    add_tb(sl, 0.62, 1.28, 12.0, 0.4, "Значения с единицами измерения — как их дал автор контента",
            14, pal["muted"], ital=True, font=pal["bfont"])
     n = min(len(stats), 3)
     cw, gap = 3.6, 0.5
@@ -1232,13 +1281,41 @@ def add_stats(prs, stats, pal, num, total, ds, variant):
     footer(sl, pal, num, total, ds)
 
 
+def draw_donut(sl, cx, cy, ro, ri, rows, pal):
+    total = sum(v for _, v in rows) or 1
+    colors = [pal["accent"], pal["accent2"], mix(pal["accent"], pal["bg"], 0.45),
+              mix(pal["accent2"], pal["bg"], 0.45), mix(pal["accent"], pal["text"], 0.3), pal["muted"]]
+    a = -90.0
+    gap = 2.0
+    for i, (lab, v) in enumerate(rows):
+        sweep = v / total * 360.0
+        a0, a1 = a + gap / 2, a + sweep - gap / 2
+        if a1 <= a0:
+            a1 = a0 + 0.5
+        steps = max(6, int((a1 - a0) / 6))
+        pts = []
+        for k in range(steps + 1):
+            ang = math.radians(a0 + (a1 - a0) * k / steps)
+            pts.append((cx + ro * math.cos(ang), cy + ro * math.sin(ang)))
+        for k in range(steps, -1, -1):
+            ang = math.radians(a0 + (a1 - a0) * k / steps)
+            pts.append((cx + ri * math.cos(ang), cy + ri * math.sin(ang)))
+        fb = sl.shapes.build_freeform(Inches(pts[0][0]), Inches(pts[0][1]), scale=1.0)
+        fb.add_line_segments([(Inches(x), Inches(y)) for x, y in pts[1:]], close=True)
+        sp = fb.convert_to_shape()
+        sp.fill.solid(); sp.fill.fore_color.rgb = colors[i % len(colors)]
+        sp.line.fill.background(); sp.shadow.inherit = False
+        a += sweep
+    return colors
+
+
 def add_data(prs, chart, rows, pal, num, total, ds, variant):
     sl = prs.slides.add_slide(prs.slide_layouts[6])
     set_bg(sl, pal["bg"]); draw_bg(sl, pal, variant)
     subject = str(prs.core_properties.subject or "")
     note = str(chart.get("chart_note") or "").strip()
     if not note:
-        note = "Оценочные доли по теме «" + (subject or "презентация") + "», приведены для наглядности."
+        note = "Оценочные доли по теме «" + (subject or "презентация") + "», для наглядности."
     add_tb(sl, 0.6, 0.3, 12.1, 0.8, trunc(str(chart.get("title") or "Данные в цифрах"), 55),
            36, pal["text"], True, font=pal["hfont"])
     add_rect(sl, 0.62, 1.15, 2.4, 0.06, pal["accent"])
@@ -1247,33 +1324,26 @@ def add_data(prs, chart, rows, pal, num, total, ds, variant):
     vmax = max(v for _, v in rows)
     ll, lv = max(rows, key=lambda r: r[1])
     lp = lv / tsum * 100 if tsum else 0
+    colors = draw_donut(sl, 2.7, 4.3, 2.0, 1.2, rows, pal)
     pie = str(chart.get("type", "")).lower() == "pie"
-    lx, ly, lw, lh = 0.6, 1.85, 3.3, 5.0
-    add_rr(sl, lx, ly, lw, lh, pal["panel"], pal["accent"], Pt(1.5))
-    add_tb(sl, lx + 0.25, ly + 0.3, lw - 0.5, 0.35, "ВСЕГО", 13, pal["muted"], True, font=pal["bfont"])
     td = "100%" if pie and 95 <= tsum <= 105 else fmt_val(tsum)
-    tl = "сумма долей (%)" if pie and 95 <= tsum <= 105 else "сумма всех значений"
-    add_tb(sl, lx + 0.2, ly + 0.7, lw - 0.4, 1.1, td, fit_fs(td, 2.8, 70, 46, 26), pal["accent"], True, font=pal["hfont"])
-    add_tb(sl, lx + 0.25, ly + 1.85, lw - 0.5, 0.35, tl, 12, pal["muted"], font=pal["bfont"])
-    add_rect(sl, lx + 0.25, ly + 2.35, lw - 0.5, 0.03, mix(pal["accent"], pal["bg"], 0.6))
-    add_tb(sl, lx + 0.25, ly + 2.55, lw - 0.5, 0.3, "🏆 ЛИДЕР", 12, pal["muted"], True, font=pal["bfont"])
-    add_tb(sl, lx + 0.25, ly + 2.9, lw - 0.5, 0.7, trunc(ll, 26), 17, pal["text"], True, font=pal["bfont"])
-    add_tb(sl, lx + 0.25, ly + 3.6, lw - 0.5, 0.5, "{:.0f}% от общего".format(lp), 20, pal["accent"], True, font=pal["hfont"])
-    add_tb(sl, lx + 0.25, ly + 4.25, lw - 0.5, 0.5, "Категорий: " + str(len(rows)), 13, pal["muted"], font=pal["bfont"])
-    rx, rw = 4.35, 8.35
+    add_tb(sl, 1.7, 3.9, 2.0, 0.8, td, fit_fs(td, 1.8, 60, 34, 20), pal["text"], True,
+           al=PP_ALIGN.CENTER, font=pal["hfont"])
+    add_tb(sl, 1.7, 4.6, 2.0, 0.4, "всего", 12, pal["muted"], al=PP_ALIGN.CENTER, font=pal["bfont"])
+    rx, rw = 5.3, 7.4
     track = mix(pal["accent"], pal["bg"], 0.85)
-    other = mix(pal["accent"], pal["bg"], 0.45)
     for i, (lab, val) in enumerate(rows[:6]):
         ry = 1.95 + i * 0.82
         pct = val / tsum * 100 if tsum else 0
         lead = (lab == ll and val == lv)
-        add_tb(sl, rx, ry, 5.4, 0.32, ("🏆 " if lead else "") + trunc(lab, 30), 15, pal["text"], True, font=pal["bfont"])
-        add_tb(sl, rx + rw - 3.0, ry - 0.04, 3.0, 0.4, fmt_val(val) + " · {:.0f}%".format(pct), 17,
+        add_rect(sl, rx, ry + 0.06, 0.26, 0.26, colors[i % len(colors)])
+        add_tb(sl, rx + 0.4, ry, 4.4, 0.32, ("🏆 " if lead else "") + trunc(lab, 28), 15, pal["text"], True, font=pal["bfont"])
+        add_tb(sl, rx + rw - 2.6, ry - 0.04, 2.6, 0.4, fmt_val(val) + " · {:.0f}%".format(pct), 17,
                pal["accent"] if lead else pal["text"], True, al=PP_ALIGN.RIGHT, font=pal["hfont"])
         by = ry + 0.38
-        add_rr(sl, rx, by, rw, 0.26, track)
+        add_rr(sl, rx, by, rw, 0.24, track)
         fw = max(0.35, rw * (val / vmax))
-        add_rr(sl, rx, by, fw, 0.26, pal["accent"] if lead else other)
+        add_rr(sl, rx, by, fw, 0.24, colors[i % len(colors)])
     footer(sl, pal, num, total, ds)
     sl.notes_slide.notes_text_frame.text = "Лидер: " + ll + " ({:.0f}%). ".format(lp) + note
 
@@ -1281,11 +1351,25 @@ def add_data(prs, chart, rows, pal, num, total, ds, variant):
 def add_final(prs, content, pal, num, total, ds, variant):
     sl = prs.slides.add_slide(prs.slide_layouts[6])
     set_bg(sl, pal["bg"]); draw_bg(sl, pal, variant)
-    concl = trunc(str(content.get("conclusion") or "Спасибо за внимание!"), 280)
-    ch = est_lines(concl, 9.9, 24) * 24 * 1.3 / 72 + 0.3
-    add_rr(sl, 1.5, 1.7, 10.3, ch, pal["panel"], a=80)
-    add_tb(sl, 1.7, 1.85, 9.9, ch - 0.25, concl, 24, pal["text"], al=PP_ALIGN.CENTER, font=pal["bfont"], ls=1.3)
-    add_tb(sl, 1.5, 1.7 + ch + 0.5, 10.3, 1.4, "СПАСИБО ЗА ВНИМАНИЕ!", 50, pal["accent"],
+    concl = trunc(str(content.get("conclusion") or "Спасибо за внимание!"), 240)
+    ch = est_lines(concl, 9.9, 22) * 22 * 1.3 / 72 + 0.3
+    add_rr(sl, 1.5, 1.4, 10.3, ch, pal["panel"], a=80)
+    add_tb(sl, 1.7, 1.55, 9.9, ch - 0.25, concl, 22, pal["text"], al=PP_ALIGN.CENTER, font=pal["bfont"], ls=1.3)
+    tks = content.get("takeaways") or []
+    if isinstance(tks, list) and tks:
+        ty = 1.4 + ch + 0.25
+        n = min(len(tks), 3)
+        cw, gap = 3.9, 0.3
+        sx = (13.333 - (n * cw + (n - 1) * gap)) / 2
+        for i, tk in enumerate(tks[:3]):
+            cx = sx + i * (cw + gap)
+            add_rr(sl, cx, ty, cw, 1.0, pal["panel"], pal["accent"], Pt(1.5))
+            add_tb(sl, cx + 0.15, ty + 0.15, cw - 0.3, 0.7, trunc(str(tk), 60), 13, pal["text"],
+                   True, al=PP_ALIGN.CENTER, font=pal["bfont"], ls=1.15)
+        hy = ty + 1.25
+    else:
+        hy = 1.4 + ch + 0.5
+    add_tb(sl, 1.5, hy, 10.3, 1.3, "СПАСИБО ЗА ВНИМАНИЕ!", 46, pal["accent"],
            True, al=PP_ALIGN.CENTER, font=pal["hfont"])
     footer(sl, pal, num, total, ds)
 
@@ -1333,8 +1417,8 @@ async def rebuild_and_send(update, context, s):
         await update.message.reply_text("😔 Ошибка: " + str(e)[:200])
 
 
-STAGES = ["🧠 GigaChat пишет текст по твоей теме…", "🖼 Ищу ТОЧНЫЕ фотографии…", "🎨 Оформляю слайды…",
-          "📦 Готовлю файл…", "✅ Презентация готова!"]
+STAGES = ["🧠 GigaChat пишет насыщенный текст…", "🖼 Ищу ТОЧНЫЕ фото (5 источников)…",
+          "🎨 Оформляю слайды и донат…", "📦 Готовлю файл…", "✅ Презентация готова!"]
 
 
 async def stage(m, i):
@@ -1353,31 +1437,44 @@ def make_stub(s):
                  "bullets": ["Почему тема «" + t + "» заслуживает внимания",
                             "Ключевые понятия и определения темы «" + t + "»",
                             "Контекст и история появления «" + t + "»",
-                            "Какие вопросы о «" + t + "» разберём дальше"],
+                            "Какие вопросы о «" + t + "» разберём дальше",
+                            "Как устроен разбор темы «" + t + "»"],
+                 "story": "Небольшая деталь, которая делает тему «" + t + "» живой.",
                  "scheme": ["Определение термина", "Контекст темы", "План разбора"],
-                 "fact": "", "speaker_notes": "Представьте тему «" + t + "»."},
+                 "fact": "", "takeaway": "Тема «" + t + "» worth attention",
+                 "speaker_notes": "Представьте тему «" + t + "»."},
                 {"title": "Главные стороны «" + t + "»", "lead": "Основные аспекты темы", "img": s.topic + " details",
                  "bullets": ["Первый аспект темы «" + t + "» и его роль",
                             "Второй компонент «" + t + "» на практике",
                             "Третий фактор развития «" + t + "»",
-                            "Как части «" + t + "» связаны между собой"],
+                            "Как части «" + t + "» связаны между собой",
+                            "Что изменяется, когда «" + t + "» растёт"],
+                 "story": "Мини-сцена про «" + t + "» для запоминания.",
                  "scheme": ["Анализ компонентов", "Взаимосвязи", "Системный взгляд"],
-                 "fact": "", "speaker_notes": "Раскройте аспекты «" + t + "»."},
+                 "fact": "", "takeaway": "Части «" + t + "» работают вместе",
+                 "speaker_notes": "Раскройте аспекты «" + t + "»."},
                 {"title": "«" + t + "» в реальной жизни", "lead": "Применение и примеры", "img": s.topic + " application",
                  "bullets": ["Где встречается «" + t + "» каждый день",
                             "Примеры и кейсы по теме «" + t + "»",
                             "Какой эффект даёт «" + t + "»",
-                            "Кому важно понимать «" + t + "»"],
+                            "Кому важно понимать «" + t + "»",
+                            "Как начать применять «" + t + "» уже сегодня"],
+                 "story": "Живой пример про «" + t + "».",
                  "scheme": ["Теория к практике", "Примеры", "Масштабирование"],
-                 "fact": "", "speaker_notes": "Приведите примеры по «" + t + "»."},
+                 "fact": "", "takeaway": "«" + t + "» применимо на практике",
+                 "speaker_notes": "Приведите примеры по «" + t + "»."},
                 {"title": "Выводы по «" + t + "»", "lead": "Итоги рассмотрения", "img": s.topic,
                  "bullets": ["Главная мысль о «" + t + "» в одном абзаце",
                             "Что запомнить о «" + t + "»",
                             "Куда развивается тема «" + t + "»",
-                            "Как применить знания о «" + t + "»"],
+                            "Как применить знания о «" + t + "»",
+                            "Какой следующий шаг по «" + t + "»"],
+                 "story": "Финальный штрих про «" + t + "».",
                  "scheme": ["Обобщение", "Перспективы", "Призыв к действию"],
-                 "fact": "", "speaker_notes": "Подведите итог по «" + t + "»."}],
+                 "fact": "", "takeaway": "Знания о «" + t + "» можно применить",
+                 "speaker_notes": "Подведите итог по «" + t + "»."}],
             "stats": [], "chart": None,
+            "takeaways": ["Тема «" + t + "» раскрыта по шагам", "Есть конкретные примеры", "Можно применять уже сегодня"],
             "conclusion": "Мы рассмотрели ключевые стороны запроса «" + t + "»."}
 
 
@@ -1442,15 +1539,17 @@ async def generate_simple_flow(update, context, s):
         cap = "✅ Готово за " + str(secs) + "с!\n🎨 " + PALETTE_NAMES.get(resolve_style(s), "")
         cap += " | 🖼 " + str(pics) + " точных фото"
         if ph:
-            cap += " | 🧩 " + str(ph) + " иллюстраций"
-        cap += " | 📝 " + str(words) + " слов\nv" + VER + " | " + str(total) + " слайдов — ровно как выбрано | "
+            cap += " | 🎭 " + str(ph) + " абстрактных панелей"
+        cap += " | 📝 " + str(words) + " слов\nv" + VER + " | " + str(total) + " слайдов | "
         cap += "{:.1f}".format(mb) + " MB"
+        if use_chart:
+            cap += " | 🍩 донат-диаграмма"
         if src == "AI":
             cap += "\n🤖 GigaChat: " + str(content.get("_model", ""))
         elif src == "wiki":
             cap += "\n⚠️ GigaChat недоступен (" + err + ") → Википедия"
         else:
-            cap += "\n⚠️ Тема слишком необычная для источников → структурированный обзор"
+            cap += "\n⚠️ Необычная тема → структурированный обзор"
         await context.bot.send_document(chat_id=cid, document=InputFile(io.BytesIO(data), filename=name + ".pptx"), caption=cap)
         kb, row = [], []
         for i in range(1, min(len(slides), 8) + 1):
