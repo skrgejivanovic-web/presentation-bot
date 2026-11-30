@@ -31,7 +31,7 @@ from telegram.ext import (
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 log = logging.getLogger("presentation-bot")
 
-VER = "39"
+VER = "40"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 GIGACHAT_CLIENT_ID = os.getenv("GIGACHAT_CLIENT_ID", "")
@@ -50,7 +50,7 @@ WIKI_API = "https://ru.wikipedia.org/w/api.php"
 EN_WIKI_API = "https://en.wikipedia.org/w/api.php"
 OPENVERSE_API = "https://api.openverse.org/v1/images/"
 FLICKR_FEED = "https://www.flickr.com/services/feeds/photos_public.gne"
-HTTP_HEADERS = {"User-Agent": "presentation-bot/14.0 (telegram bot)"}
+HTTP_HEADERS = {"User-Agent": "presentation-bot/15.0 (telegram bot)"}
 
 COUNTS = (3, 5, 7, 10, 12, 15)
 MIN_PHOTOS = 5
@@ -300,8 +300,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     st = "✅ Ключи GigaChat на месте. Проверка: /status" if GIGACHAT_AUTH_KEY else "⚠️ Ключи GigaChat не найдены!"
     await update.message.reply_text(
         "Привет! Я делаю презентации .pptx строго по твоему запросу.\n\n"
-        "• 7 сервисов фото работают параллельно\n"
-        "• Гарантия: минимум 5 фото на презентацию\n\n"
+        "• Текст пишет GigaChat; если он молчит — чистый обзор по теме (без мусора)\n"
+        "• Фото только из статьи по теме / английских запросов\n\n"
         + st + "\n\n(версия " + VER + ")")
 
 
@@ -557,9 +557,9 @@ async def ask_gigachat(prompt):
             {"role": "user", "content": prompt}]
     last = "no models"
     for model in cands:
-        pay = {"model": model, "messages": msgs, "temperature": 0.4, "max_tokens": 6000}
+        pay = {"model": model, "messages": msgs, "temperature": 0.4, "max_tokens": 5000}
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=150)) as sess:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as sess:
                 async with sess.post(GIGACHAT_API_BASE + "/chat/completions", json=pay,
                                      headers={"Authorization": "Bearer " + token,
                                               "Content-Type": "application/json"}, ssl=GIGACHAT_SSL) as r:
@@ -612,74 +612,6 @@ async def ask_ai_multi(s):
     raise RuntimeError("мало слайдов от GigaChat")
 
 
-def _sig_overlap(a, b):
-    ta = [x[:5] for x in re.findall(r"[a-zа-яё]{4,}", (a or "").lower())]
-    tb = [x[:5] for x in re.findall(r"[a-zа-яё]{4,}", (b or "").lower())]
-    return any(x == y or x.startswith(y) or y.startswith(x) for x in ta for y in tb)
-
-
-async def wiki_fallback(s):
-    api = WIKI_API if s.lang == "ru" else EN_WIKI_API
-    p = {"action": "query", "format": "json", "generator": "search", "gsrsearch": s.topic,
-         "gsrlimit": "1", "gsrnamespace": "0", "prop": "extracts|pageimages",
-         "explaintext": "1", "piprop": "thumbnail", "pithumbsize": "900"}
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15), headers=HTTP_HEADERS) as sess:
-        async with sess.get(api, params=p) as r:
-            d = await r.json(content_type=None)
-    pages = (d.get("query") or {}).get("pages") or {}
-    if not pages:
-        raise ValueError("no wiki")
-    pg = list(pages.values())[0]
-    art = pg.get("title", s.topic)
-    if not _sig_overlap(art, s.topic):
-        raise ValueError("wiki irrelevant: " + art)
-    ext = (pg.get("extract") or "").strip()
-    thumb = (pg.get("thumbnail") or {}).get("source")
-    sents = [x.strip() for x in re.split(r"(?<=[.!?])\s+", ext) if x.strip()]
-    good = [x for x in sents if 25 < len(x) < 230]
-    if not good:
-        good = ["Сведения по запросу «" + s.topic + "»", "Практическое значение", "Ключевые аспекты"]
-    slides = []
-    secs = re.split(r"\n==+\s*(.+?)\s*==+\n?", ext)
-    if len(secs) >= 4:
-        st, sb = [], []
-        for i in range(1, len(secs), 2):
-            t = secs[i].strip().replace("=", "").strip()
-            b = secs[i + 1] if i + 1 < len(secs) else ""
-            if t and len(b) > 50:
-                st.append(t); sb.append(b)
-        for i in range(min(s.count, len(st), 12)):
-            ss = [x.strip() for x in re.split(r"(?<=[.!?])\s+", sb[i]) if x.strip()]
-            bl = [x for x in ss if 25 < len(x) < 210][:4]
-            if len(bl) < 2:
-                bl += [x for x in good if x not in bl][:2 - len(bl)]
-            slides.append({"title": st[i][:40], "lead": bl[0][:140] if bl else st[i],
-                           "img": art + " " + st[i], "bullets": bl[:4],
-                           "details": bl[4:6] or bl[1:3],
-                           "scheme": [b[:50] for b in bl[:4]], "fact": "",
-                           "speaker_notes": "Раздел «" + st[i] + "»."})
-    if len(slides) < 3:
-        slides = []
-        chunk = max(3, len(good) // max(s.count, 1))
-        titles = ["Определение и суть", "История", "Принципы", "Применение", "Преимущества",
-                  "Ограничения", "Тренды", "Примеры", "Методы", "Влияние", "Факты",
-                  "Сравнение", "Экономика", "Перспективы", "Итоги"]
-        for i in range(min(s.count, max(3, len(good) // chunk))):
-            part = good[i * chunk:(i + 1) * chunk]
-            bl = [x for x in part if 25 < len(x) < 210][:4]
-            if len(bl) < 2:
-                bl += [x for x in good if x not in bl][:2 - len(bl)]
-            t = titles[i] if i < len(titles) else "Аспект " + str(i + 1)
-            slides.append({"title": t, "lead": bl[0][:140] if bl else t, "img": art + " " + t,
-                           "bullets": bl[:4], "details": bl[1:3],
-                           "scheme": [b[:50] for b in bl[:4]], "fact": "",
-                           "speaker_notes": "Тема «" + t + "»."})
-    return {"title": s.topic, "subtitle": "По материалам открытых источников", "img": art,
-            "intro": "Обзор по запросу «" + s.topic + "».", "slides": slides,
-            "stats": [], "chart": None, "takeaways": [],
-            "conclusion": "Мы рассмотрели основные стороны запроса «" + s.topic + "»."}, thumb
-
-
 def prepare_image(raw, w=900, h=600, q=85):
     img = Image.open(io.BytesIO(raw)).convert("RGB")
     ar = w / h
@@ -712,7 +644,10 @@ STOP = {"the", "and", "for", "with", "from", "that", "this", "into", "over", "un
         "modern", "new", "old", "big", "small", "large", "type", "types", "kind", "kinds"}
 BLACK = ("poster", "typography", "logo", "wordmark", "how long", "diagram", "chart", "graph",
          "plot", "schematic", "tree", "battery", "batteries", "icon", "flag", "map",
-         "screenshot", "schema", "data structure", "coordinate", "axis")
+         "screenshot", "schema", "data structure", "coordinate", "axis", "certificate",
+         "certificat", "moon", "lunar", "arrested", "europe", "map of")
+POOL_BLACK = ("logo", "icon", "commons-logo", "edit-", "symbol", "flag", "wiki", "button", "stub",
+              "map", "certificate", "moon", "arrested")
 
 
 def _words(t):
@@ -866,28 +801,14 @@ async def src_wiki_pi(sess, base, word):
     return res
 
 
-async def fetch_slide(sess, item, topic):
+async def fetch_slide(sess, item):
     en = re.findall(r"[a-z]{3,}", str(item.get("img") or "").lower())
-    ru = re.findall(r"[а-яё]{4,}", str(item.get("title") or "").lower())
-    qs = []
-    if en:
-        qs.append(" ".join(en[:2])); qs.append(en[0])
-    if ru:
-        qs.append(" ".join(ru[:2])); qs.append(ru[0])
-    jobs = []
-    for qq in qs[:2]:
-        jobs.append(src_commons(sess, qq, 3))
-    if qs:
-        jobs.append(src_openverse(sess, qs[0]))
-    if en:
-        jobs.append(src_flickr(sess, " ".join(en[:3])))
-        jobs.append(src_wiki_rest(sess, EN_WIKI_API, en[0]))
-        jobs.append(src_wiki_pi(sess, EN_WIKI_API, en[0]))
-    if ru:
-        jobs.append(src_wiki_rest(sess, WIKI_API, ru[0]))
-        jobs.append(src_wiki_pi(sess, WIKI_API, ru[0]))
-    if not jobs:
+    if not en:
         return None
+    qs = [" ".join(en[:2]), en[0]]
+    jobs = [src_commons(sess, qs[0], 3), src_commons(sess, qs[1], 1),
+            src_openverse(sess, qs[0]), src_flickr(sess, " ".join(en[:3])),
+            src_wiki_rest(sess, EN_WIKI_API, en[0]), src_wiki_pi(sess, EN_WIKI_API, en[0])]
     outs = await asyncio.gather(*[asyncio.wait_for(j, 4) for j in jobs], return_exceptions=True)
     cands = []
     for o in outs:
@@ -910,7 +831,7 @@ async def fetch_slide(sess, item, topic):
     return None
 
 
-async def fetch_imgs(slides, topic, limit=10, q=85):
+async def fetch_imgs(slides, limit=10, q=85):
     out = [None] * len(slides)
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6, connect=3), headers=HTTP_HEADERS) as sess:
         tasks = []
@@ -918,7 +839,7 @@ async def fetch_imgs(slides, topic, limit=10, q=85):
         for i, x in enumerate(slides):
             if i >= limit:
                 continue
-            tasks.append(fetch_slide(sess, x, topic)); idxs.append(i)
+            tasks.append(fetch_slide(sess, x)); idxs.append(i)
         if not tasks:
             return out
         try:
@@ -930,43 +851,87 @@ async def fetch_imgs(slides, topic, limit=10, q=85):
     return out
 
 
-async def fetch_pool(sess, content, topic, want=8):
-    en = _words(str(content.get("img") or ""))
-    ru = _words(topic)
-    qs = []
-    if en:
-        qs.append(" ".join(en[:2])); qs.append(en[0])
-    if ru:
-        qs.append(" ".join(ru[:2])); qs.append(ru[0])
-    jobs = []
-    for qq in qs[:2]:
-        jobs.append(src_commons(sess, qq, 0))
-        jobs.append(src_openverse(sess, qq))
-    if not jobs:
-        return []
-    outs = await asyncio.gather(*[asyncio.wait_for(j, 4) for j in jobs], return_exceptions=True)
-    cands = []
+async def article_pool(sess, topic, en_img, want=10):
+    titles = []
+
+    async def get_titles(api, ttl):
+        if not ttl:
+            return []
+        try:
+            p = {"action": "query", "titles": ttl, "prop": "images", "imlimit": "50", "format": "json"}
+            async with sess.get(api, params=p) as r:
+                d = await r.json(content_type=None)
+            out = []
+            for pg in ((d.get("query") or {}).get("pages") or {}).values():
+                for im in pg.get("images", []):
+                    t = im.get("title", "")
+                    if t.lower().endswith((".jpg", ".jpeg", ".png")):
+                        out.append(t)
+            return out
+        except Exception:
+            return []
+
+    outs = await asyncio.gather(
+        asyncio.wait_for(get_titles(WIKI_API, topic), 4),
+        asyncio.wait_for(get_titles(EN_WIKI_API, en_img), 4),
+        return_exceptions=True)
     for o in outs:
         if isinstance(o, list):
-            cands.extend(o)
-    cands.sort(key=lambda x: -x[0])
-    seen = set()
+            titles.extend(o)
+    titles = list(dict.fromkeys(titles))[:40]
+
+    async def info(chunk):
+        try:
+            p = {"action": "query", "titles": "|".join(chunk), "prop": "imageinfo",
+                 "iiprop": "url|mime|size", "iiurlwidth": "900", "format": "json"}
+            async with sess.get(COMMONS_API, params=p) as r:
+                d = await r.json(content_type=None)
+            res = []
+            for pg in ((d.get("query") or {}).get("pages") or {}).values():
+                ttl = pg.get("title", "")
+                if any(b in ttl.lower() for b in POOL_BLACK):
+                    continue
+                inf = (pg.get("imageinfo") or [{}])[0]
+                if inf.get("mime") not in ("image/jpeg", "image/png") or not _size_ok(inf):
+                    continue
+                u = inf.get("thumburl") or inf.get("url")
+                if u:
+                    res.append(u)
+            return res
+        except Exception:
+            return []
+
+    chunks = [titles[i:i + 20] for i in range(0, len(titles), 20)]
+    outs = await asyncio.gather(*[asyncio.wait_for(info(c), 4) for c in chunks], return_exceptions=True)
     urls = []
-    for sc, u in cands:
-        if u not in seen:
-            seen.add(u); urls.append(u)
-        if len(urls) >= want:
-            break
+    for o in outs:
+        if isinstance(o, list):
+            urls.extend(o)
+    urls = list(dict.fromkeys(urls))[:want]
     if not urls:
         return []
     ims = await asyncio.gather(*[asyncio.wait_for(_dl(sess, u), 5) for u in urls], return_exceptions=True)
-    pool, seenb = [], set()
+    pool, seen = [], set()
     for im in ims:
         if isinstance(im, bytes):
             k = im[:200]
-            if k not in seenb:
-                seenb.add(k); pool.append(im)
+            if k not in seen:
+                seen.add(k); pool.append(im)
     return pool
+
+
+async def rest_lead(sess, base, word):
+    if not word:
+        return None
+    try:
+        u = base.replace("/w/api.php", "") + "/api/rest_v1/page/summary/" + urllib.parse.quote(word)
+        async with sess.get(u) as r:
+            if r.status == 200:
+                d = await r.json(content_type=None)
+                return (d.get("thumbnail") or {}).get("source")
+    except Exception:
+        pass
+    return None
 
 
 # ==================== ГРАФИКА ====================
@@ -1198,6 +1163,7 @@ def clean_bullets(raw, lim=4):
     out = []
     for b in raw or []:
         t = str(b).strip().strip('"\'«»`·—– ')
+        t = t.replace("́", "").replace("̀", "")
         if len(t) >= 5:
             out.append(t[:250])
         if len(out) >= lim:
@@ -1565,7 +1531,7 @@ async def rebuild_and_send(update, context, s):
         await update.effective_chat.send_message("😔 Ошибка: " + str(e)[:200])
 
 
-STAGES = ["🧠 GigaChat пишет текст…", "🖼 7 сервисов ищут фото параллельно…", "🎨 Подбираю обои под тему…",
+STAGES = ["🧠 GigaChat пишет текст…", "🖼 Ищу фото по теме…", "🎨 Подбираю обои под тему…",
           "📦 Готовлю файл…", "✅ Презентация готова!"]
 
 
@@ -1578,10 +1544,10 @@ async def stage(m, i):
 
 def make_stub(s):
     t = trunc(s.topic, 45)
-    return {"title": s.topic, "subtitle": "Обзор темы", "img": s.topic,
+    return {"title": s.topic, "subtitle": "Обзор темы", "img": "",
             "intro": "Презентация по запросу «" + t + "».",
             "slides": [
-                {"title": "Что такое «" + t + "»", "lead": "Знакомство с предметом", "img": s.topic,
+                {"title": "Что такое «" + t + "»", "lead": "Знакомство с предметом", "img": "",
                  "bullets": ["Почему тема «" + t + "» заслуживает внимания",
                             "Ключевые понятия и определения темы «" + t + "»",
                             "Контекст и история появления «" + t + "»",
@@ -1590,7 +1556,7 @@ def make_stub(s):
                             "Понимание «" + t + "» помогает принимать решения"],
                  "scheme": ["Определение термина", "Контекст темы", "План разбора"],
                  "fact": "", "speaker_notes": "Представьте тему «" + t + "»."},
-                {"title": "Главные стороны «" + t + "»", "lead": "Основные аспекты темы", "img": s.topic + " details",
+                {"title": "Главные стороны «" + t + "»", "lead": "Основные аспекты темы", "img": "",
                  "bullets": ["Первый аспект темы «" + t + "» и его роль",
                             "Второй компонент «" + t + "» на практике",
                             "Третий фактор развития «" + t + "»",
@@ -1599,7 +1565,7 @@ def make_stub(s):
                             "Вместе они дают целостную картину"],
                  "scheme": ["Анализ компонентов", "Взаимосвязи", "Системный взгляд"],
                  "fact": "", "speaker_notes": "Раскройте аспекты «" + t + "»."},
-                {"title": "«" + t + "» в реальной жизни", "lead": "Применение и примеры", "img": s.topic + " application",
+                {"title": "«" + t + "» в реальной жизни", "lead": "Применение и примеры", "img": "",
                  "bullets": ["Где встречается «" + t + "» каждый день",
                             "Примеры и кейсы по теме «" + t + "»",
                             "Какой эффект даёт «" + t + "»",
@@ -1608,7 +1574,7 @@ def make_stub(s):
                             "Эффект заметен уже через неделю применения"],
                  "scheme": ["Теория к практике", "Примеры", "Масштабирование"],
                  "fact": "", "speaker_notes": "Приведите примеры по «" + t + "»."},
-                {"title": "Выводы по «" + t + "»", "lead": "Итоги рассмотрения", "img": s.topic,
+                {"title": "Выводы по «" + t + "»", "lead": "Итоги рассмотрения", "img": "",
                  "bullets": ["Главная мысль о «" + t + "» в одном абзаце",
                             "Что запомнить о «" + t + "»",
                             "Куда развивается тема «" + t + "»",
@@ -1629,18 +1595,14 @@ async def generate_simple_flow(update, context, s):
     t0 = time.monotonic()
     try:
         await stage(status, 0)
-        src, err, wthumb = "AI", "", None
+        src, err = "AI", ""
         try:
             content = await ask_ai_multi(s)
         except Exception as e:
             err = str(e)[:150]
             log.warning("AI failed: %s", e)
-            try:
-                content, wthumb = await wiki_fallback(s); src = "wiki"
-            except Exception as we:
-                log.error("wiki failed: %s", we)
-                content = make_stub(s)
-                src = "stub"
+            content = make_stub(s)
+            src = "stub"
         slides, use_stats, use_chart, total = plan_layout(content, s)
         content["slides"] = slides
         if not use_stats:
@@ -1649,12 +1611,29 @@ async def generate_simple_flow(update, context, s):
             content["chart"] = None
         s.last_content = content
         await stage(status, 1)
+        en_img = str(content.get("img") or "")
+        ru_words = re.findall(r"[а-яё]{4,}", s.topic.lower())
+        en_words = re.findall(r"[a-z]{3,}", en_img.lower())
         async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8, connect=3), headers=HTTP_HEADERS) as sess:
             try:
-                pool = await asyncio.wait_for(fetch_pool(sess, content, s.topic, want=8), 15)
+                pool = await asyncio.wait_for(article_pool(sess, s.topic, en_img, want=10), 15)
             except Exception:
                 pool = []
-        imgs = await fetch_imgs(slides, s.topic, limit=min(len(slides), 10), q=85)
+            if not pool and ru_words:
+                try:
+                    pool = await asyncio.wait_for(
+                        article_pool(sess, " ".join(ru_words[:2]), " ".join(en_words[:2]), want=10), 15)
+                except Exception:
+                    pool = []
+            lead_ru = await rest_lead(sess, WIKI_API, s.topic)
+            lead_en = await rest_lead(sess, EN_WIKI_API, en_img)
+            leads = []
+            for u in (lead_ru, lead_en):
+                if u:
+                    im = await _dl(sess, u)
+                    if im:
+                        leads.append(im)
+        imgs = await fetch_imgs(slides, limit=min(len(slides), 10), q=85)
         used = set()
         for im in imgs:
             if im:
@@ -1666,7 +1645,7 @@ async def generate_simple_flow(update, context, s):
                     pi += 1
                 if pi < len(pool):
                     imgs[i] = pool[pi]; used.add(pool[pi][:200]); pi += 1
-        timg = wthumb
+        timg = leads[0] if leads else None
         if not timg:
             for im in pool:
                 if im[:200] not in used:
@@ -1706,10 +1685,8 @@ async def generate_simple_flow(update, context, s):
             cap += " | 🍩 донат"
         if src == "AI":
             cap += "\n🤖 GigaChat: " + str(content.get("_model", ""))
-        elif src == "wiki":
-            cap += "\n⚠️ GigaChat недоступен (" + err + ") → Википедия"
         else:
-            cap += "\n⚠️ Необычная тема → структурированный обзор"
+            cap += "\n⚠️ GigaChat молчит (" + err + ") → чистый обзор по теме"
         await context.bot.send_document(chat_id=cid, document=InputFile(io.BytesIO(data), filename=name + ".pptx"), caption=cap)
         kb, row = [], []
         for i in range(1, min(len(slides), 8) + 1):
