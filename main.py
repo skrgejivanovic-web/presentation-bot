@@ -5,9 +5,11 @@ import json
 import logging
 import math
 import os
+import random
 import re
 import ssl
 import time
+import urllib.parse
 import uuid
 import zlib
 from datetime import datetime
@@ -29,7 +31,7 @@ from telegram.ext import (
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 log = logging.getLogger("presentation-bot")
 
-VER = "34"
+VER = "35"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 GIGACHAT_CLIENT_ID = os.getenv("GIGACHAT_CLIENT_ID", "")
@@ -47,7 +49,7 @@ COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 WIKI_API = "https://ru.wikipedia.org/w/api.php"
 EN_WIKI_API = "https://en.wikipedia.org/w/api.php"
 OPENVERSE_API = "https://api.openverse.org/v1/images/"
-HTTP_HEADERS = {"User-Agent": "presentation-bot/9.0 (telegram bot)"}
+HTTP_HEADERS = {"User-Agent": "presentation-bot/10.0 (telegram bot)"}
 
 COUNTS = (3, 5, 7, 10, 12, 15)
 
@@ -57,6 +59,7 @@ TYPO_FIXES = {
     "презинтация": "презентация", "приготвить": "приготовить",
     "расказать": "рассказать", "росказать": "рассказать",
     "касмас": "космос", "космас": "космос", "спотр": "спорт", "футболл": "футбол",
+    "поликлинека": "поликлиника", "больнеца": "больница",
 }
 
 
@@ -133,7 +136,7 @@ THEME_FONTS = {
 
 THEME_RULES = (
     ("ocean", 2, ("море", "океан", "подвод", "волн", "пляж", "sea", "ocean", "underwater", "beach")),
-    ("med", 2, ("медиц", "здоров", "врач", "больн", "лекар", "клиник", "диагност", "пациент", "болезн", "хирург", "health", "medical", "doctor", "hospital")),
+    ("med", 2, ("медиц", "здоров", "врач", "больн", "поликлиник", "лекар", "клиник", "диагност", "пациент", "болезн", "хирург", "health", "medical", "doctor", "hospital", "clinic")),
     ("food", 2, ("еда", "кулинар", "рецепт", "готов", "приготов", "ужин", "обед", "завтрак", "блюд", "паст", "cook", "dinner", "food", "dish", "pasta")),
     ("space", 2, ("косм", "звезд", "планет", "вселен", "галакт", "ракет", "луна", "марс", "orbit", "rocket", "moon", "mars", "space")),
     ("nature", 2, ("природ", "экол", "лес", "растен", "животн", "климат", "forest", "animal", "climate", "nature")),
@@ -175,6 +178,35 @@ def auto_style(topic):
     return pool[zlib.crc32((topic or "").encode("utf-8")) % len(pool)]
 
 
+# Умные пулы обоев под тему: hero = титул/финал, content = остальные
+HERO_BG = [0, 1, 9, 10, 15, 20, 25, 29, 33]
+SUBTLE_BG = [3, 4, 6, 8, 11, 12, 14, 16, 18, 19, 23, 26, 28, 30, 31, 32, 34]
+THEME_BG = {
+    "ocean": [1, 13, 25, 29, 24, 7], "space": [1, 13, 25, 29, 16, 21],
+    "tech": [19, 18, 6, 26, 31, 4], "neon": [19, 18, 6, 26, 31, 4], "gaming": [19, 18, 6, 26, 31, 4],
+    "med": [32, 3, 26, 11, 17, 4], "mint": [32, 3, 26, 11, 17, 4], "psychology": [3, 26, 11, 17, 10, 1],
+    "food": [16, 9, 8, 14, 28, 22], "candy": [16, 9, 8, 14, 28, 22], "coffee": [22, 12, 24, 27, 14, 2],
+    "finance": [12, 22, 34, 2, 27, 11], "royal": [12, 22, 34, 2, 27, 15],
+    "mono": [19, 31, 11, 32, 4, 17], "paper": [19, 31, 11, 32, 4, 17],
+    "nature": [5, 27, 24, 7, 20, 3], "real_estate": [5, 27, 24, 7, 20, 3],
+    "history": [22, 12, 27, 2, 15, 20], "science": [13, 25, 29, 1, 19, 6],
+    "travel": [10, 20, 24, 7, 28, 16], "sport": [18, 30, 12, 2, 23, 4], "auto": [18, 30, 12, 2, 23, 4],
+    "music": [9, 16, 28, 14, 21, 10], "art": [9, 16, 28, 14, 21, 10],
+    "fashion": [11, 31, 17, 4, 19, 32], "edu": [3, 8, 26, 11, 17, 19], "light": [3, 8, 26, 11, 17, 19],
+    "dark": [0, 1, 10, 15, 20, 25], "color": [9, 16, 8, 14, 28, 22],
+    "sunset": [0, 10, 20, 25, 2, 23], "lava": [0, 10, 20, 25, 2, 23],
+}
+
+
+def pick_bg(theme, seed, idx, kind):
+    base = THEME_BG.get(theme, SUBTLE_BG)
+    if kind == "hero":
+        pool = [v for v in base if v in HERO_BG] or HERO_BG
+    else:
+        pool = [v for v in base if v in SUBTLE_BG] or base
+    return pool[(seed + idx * 7) % len(pool)]
+
+
 WHITE = RGBColor(0xFF, 0xFF, 0xFF)
 
 
@@ -186,6 +218,7 @@ class Session:
         self.lang = "ru"
         self.style = "auto"
         self.busy = False
+        self.bg_shift = 0
         self.last_content = None
         self.last_imgs = None
         self.last_title_img = None
@@ -236,6 +269,7 @@ def settings_keyboard(s):
         InlineKeyboardButton(mark(s.style == "paper", "📜 Бумага"), callback_data="style:paper"),
         InlineKeyboardButton(mark(s.style == "mono", "⬛ Моно"), callback_data="style:mono"),
     ])
+    rows.append([InlineKeyboardButton("🎲 Случайная тема", callback_data="rand")])
     if s.history:
         hr = []
         for i, h in enumerate(s.history[-3:], 1):
@@ -266,7 +300,8 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Привет! Я делаю презентации .pptx строго по твоему запросу.\n\n"
         "• Короткое сообщение = тема\n• Длинный текст (220+ символов) = презентация по нему\n"
-        "• 31 тема, 35 фонов, донат-диаграммы, точные фото\n\n"
+        "• 31 тема, умные обои под тему, донат-диаграммы, точные фото\n"
+        "• После генерации: 🎭 другой фон, 🎲 случайная тема\n\n"
         + st + "\n\n(версия " + VER + ")")
 
 
@@ -288,7 +323,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "📚 Справка\n\n1. Тема или длинный текст\n2. Настройки\n3. «Создать»\n\n"
-        "/start /status /content /cancel\n\nВерсия " + VER)
+        "/start /status /content /cancel\n\nПосле файла: 🎭 фон, 🎲 тема, 🔄 перегенерация.\n\nВерсия " + VER)
 
 
 async def cmd_content(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -354,6 +389,20 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         s.lang = d.split(":", 1)[1]; await q.answer(); await refresh(q, s)
     elif d.startswith("style:"):
         s.style = d.split(":", 1)[1]; await q.answer(); await refresh(q, s)
+    elif d == "rand":
+        s.style = random.choice(list(PALETTES.keys()))
+        await q.answer("🎲 " + PALETTE_NAMES.get(s.style, ""))
+        if s.last_content:
+            await rebuild_and_send(update, context, s)
+        else:
+            await refresh(q, s)
+    elif d == "bg":
+        s.bg_shift += 1
+        await q.answer("🎭 Меняю обои…")
+        if s.last_content:
+            await rebuild_and_send(update, context, s)
+        else:
+            await refresh(q, s)
     elif d.startswith("hidx:"):
         try:
             i = int(d.split(":", 1)[1]) - 1
@@ -650,18 +699,10 @@ def _tok_hit(a, b):
     return a == b or a.startswith(b) or b.startswith(a)
 
 
-def _img_score(qt, tt):
+def _hits(qt, tt):
     if not qt or not tt:
-        return 0, False
-    hits = sum(1 for a in qt if any(_tok_hit(a, b) for b in tt))
-    first = any(_tok_hit(qt[0], b) for b in tt)
-    return hits, first
-
-
-def _img_ok(qt, hits, first):
-    if not first:
-        return False
-    return hits >= 2 if len(qt) >= 2 else hits >= 1
+        return 0
+    return sum(1 for a in qt if any(_tok_hit(a, b) for b in tt))
 
 
 def _size_ok(inf):
@@ -695,14 +736,11 @@ async def fetch_img(query, ru_title=None, q=85):
     qt = _ptoks(query)
     rt = _ptoks(ru_title) if ru_title else []
     qwords = re.findall(r"[a-z]{3,}", (query or "").lower())
+    need = 2 if len(qt) >= 3 else 1
     cands = []
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8, connect=3), headers=HTTP_HEADERS) as sess:
-        searches = []
-        if qwords:
-            searches.append(("filetype:bitmap " + " ".join("intitle:" + t for t in qwords[:3]), 3))
-            searches.append(("filetype:bitmap " + " ".join("intitle:" + t for t in qwords[:2]), 2))
-        searches.append(("filetype:bitmap " + query, 0))
-        for srch, bonus in searches:
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6, connect=3), headers=HTTP_HEADERS) as sess:
+        async def commons(srch, bonus):
+            res = []
             try:
                 p = {"action": "query", "format": "json", "generator": "search", "gsrnamespace": "6",
                      "gsrsearch": srch, "gsrlimit": "8", "prop": "imageinfo",
@@ -716,69 +754,104 @@ async def fetch_img(query, ru_title=None, q=85):
                     inf = (pg.get("imageinfo") or [{}])[0]
                     if inf.get("mime") not in ("image/jpeg", "image/png") or not _size_ok(inf):
                         continue
-                    hits, first = _img_score(qt, _ptoks(ttl))
-                    if _img_ok(qt, hits, first):
+                    tt = _ptoks(ttl)
+                    h = _hits(qt, tt)
+                    if h >= need:
+                        first = any(_tok_hit(qt[0], b) for b in tt) if qt else False
                         u = inf.get("thumburl") or inf.get("url")
                         if u:
-                            cands.append((hits * 10 + bonus, u))
-            except Exception:
-                continue
-        try:
-            p = {"action": "query", "format": "json", "generator": "search", "gsrsearch": query,
-                 "gsrlimit": "5", "gsrnamespace": "0", "prop": "pageimages",
-                 "piprop": "thumbnail", "pithumbsize": "900"}
-            async with sess.get(EN_WIKI_API, params=p) as r:
-                d = await r.json(content_type=None)
-            for pg in ((d.get("query") or {}).get("pages") or {}).values():
-                hits, first = _img_score(qt, _ptoks(pg.get("title", "")))
-                if _img_ok(qt, hits, first):
-                    u = (pg.get("thumbnail") or {}).get("source", "")
-                    if u:
-                        cands.append((hits * 10 + 1, u))
-        except Exception:
-            pass
-        if rt:
-            try:
-                p = {"action": "query", "format": "json", "generator": "search", "gsrsearch": ru_title or "",
-                     "gsrlimit": "5", "gsrnamespace": "0", "prop": "pageimages",
-                     "piprop": "thumbnail", "pithumbsize": "900"}
-                async with sess.get(WIKI_API, params=p) as r:
-                    d = await r.json(content_type=None)
-                for pg in ((d.get("query") or {}).get("pages") or {}).values():
-                    hits, first = _img_score(rt, _ptoks(pg.get("title", "")))
-                    if _img_ok(rt, hits, first):
-                        u = (pg.get("thumbnail") or {}).get("source", "")
-                        if u:
-                            cands.append((hits * 10, u))
+                            res.append((h * 10 + bonus + (2 if first else 0), u))
             except Exception:
                 pass
-        try:
-            async with sess.get(OPENVERSE_API, params={"q": query, "page_size": "8"}) as r:
-                if r.status == 200:
-                    for res in (await r.json(content_type=None)).get("results") or []:
-                        ttl = res.get("title", "")
-                        if any(w in ttl.lower() for w in POSTER_WORDS):
-                            continue
-                        hits, first = _img_score(qt, _ptoks(ttl))
-                        if _img_ok(qt, hits, first):
-                            u = res.get("url") or ""
-                            if u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-                                cands.append((hits * 10, u))
-        except Exception:
-            pass
+            return res
+
+        async def wiki_gen(api, qu, qt_use, bonus):
+            res = []
+            if not qu:
+                return res
+            try:
+                p = {"action": "query", "format": "json", "generator": "search", "gsrsearch": qu,
+                     "gsrlimit": "5", "gsrnamespace": "0", "prop": "pageimages",
+                     "piprop": "thumbnail", "pithumbsize": "900"}
+                async with sess.get(api, params=p) as r:
+                    d = await r.json(content_type=None)
+                for pg in ((d.get("query") or {}).get("pages") or {}).values():
+                    tt = _ptoks(pg.get("title", ""))
+                    h = _hits(qt_use, tt)
+                    if h >= 1 and (len(tt) <= 2 or h >= 2):
+                        u = (pg.get("thumbnail") or {}).get("source", "")
+                        if u:
+                            res.append((h * 10 + bonus, u))
+            except Exception:
+                pass
+            return res
+
+        async def rest(base, ttl, qt_use):
+            res = []
+            if not ttl:
+                return res
+            try:
+                u = base.replace("/w/api.php", "") + "/api/rest_v1/page/summary/" + urllib.parse.quote(ttl.replace(" ", "_"))
+                async with sess.get(u) as r:
+                    if r.status == 200:
+                        d = await r.json(content_type=None)
+                        th = (d.get("thumbnail") or {}).get("source")
+                        h = _hits(qt_use, _ptoks(d.get("title", "")))
+                        if th and h >= 1:
+                            res.append((h * 10 + 6, th))
+            except Exception:
+                pass
+            return res
+
+        async def openv():
+            res = []
+            try:
+                async with sess.get(OPENVERSE_API, params={"q": query, "page_size": "8"}) as r:
+                    if r.status == 200:
+                        for rx in (await r.json(content_type=None)).get("results") or []:
+                            ttl = rx.get("title", "")
+                            if any(w in ttl.lower() for w in POSTER_WORDS):
+                                continue
+                            h = _hits(qt, _ptoks(ttl))
+                            if h >= need:
+                                u = rx.get("url") or ""
+                                if u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                                    res.append((h * 10, u))
+            except Exception:
+                pass
+            return res
+
+        jobs = []
+        if qwords:
+            jobs.append(commons("filetype:bitmap " + " ".join("intitle:" + t for t in qwords[:3]), 3))
+        jobs.append(commons("filetype:bitmap " + query, 0))
+        jobs.append(wiki_gen(EN_WIKI_API, query, qt, 1))
+        if ru_title:
+            jobs.append(wiki_gen(WIKI_API, ru_title, rt, 0))
+        jobs.append(rest(EN_WIKI_API, query, qt))
+        if ru_title:
+            jobs.append(rest(WIKI_API, ru_title, rt))
+        jobs.append(openv())
+        outs = await asyncio.gather(*[asyncio.wait_for(j, 6) for j in jobs], return_exceptions=True)
+        for o in outs:
+            if isinstance(o, list):
+                cands.extend(o)
     if not cands:
         log.info("img NONE for %s -> abstract", query)
         return None
     cands.sort(key=lambda x: -x[0])
     seen = set()
-    for score, u in cands[:4]:
-        if u in seen:
-            continue
-        seen.add(u)
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8), headers=HTTP_HEADERS) as s2:
-            im = await _dl(s2, u, q)
-        if im:
-            log.info("img OK score=%d: %s", score, query)
+    urls = []
+    for sc, u in cands:
+        if u not in seen:
+            seen.add(u); urls.append(u)
+        if len(urls) >= 3:
+            break
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=8), headers=HTTP_HEADERS) as s2:
+        ims = await asyncio.gather(*[asyncio.wait_for(_dl(s2, u, q), 8) for u in urls], return_exceptions=True)
+    for im in ims:
+        if isinstance(im, bytes):
+            log.info("img OK for %s", query)
             return im
     return None
 
@@ -1352,26 +1425,26 @@ def build_pptx(content, s, slide_imgs, title_img):
     pal = dict(PALETTES.get(key, PALETTES["dark"]))
     hf, bf = THEME_FONTS.get(key, ("Segoe UI", "Calibri"))
     pal["hfont"], pal["bfont"] = hf, bf
-    seed = zlib.crc32(s.topic.encode("utf-8"))
+    seed = zlib.crc32(s.topic.encode("utf-8")) + s.bg_shift * 101
     slides, use_stats, use_chart, total = plan_layout(content, s)
-    add_title(prs, content, pal, s, title_img, ds, seed % BG_COUNT, total)
+    add_title(prs, content, pal, s, title_img, ds, pick_bg(key, seed, 0, "hero"), total)
     num = 2
     for i, item in enumerate(slides):
         img = slide_imgs[i] if i < len(slide_imgs) else None
-        add_content(prs, item, pal, num, total, img, ds, (seed + (i + 1) * 7) % BG_COUNT)
+        add_content(prs, item, pal, num, total, img, ds, pick_bg(key, seed, i + 1, "content"))
         num += 1
     if use_stats:
-        add_stats(prs, content.get("stats") or [], pal, num, total, ds, (seed + 3) % BG_COUNT); num += 1
+        add_stats(prs, content.get("stats") or [], pal, num, total, ds, pick_bg(key, seed, len(slides) + 1, "content")); num += 1
     if use_chart:
-        add_data(prs, content.get("chart"), chart_rows(content.get("chart")), pal, num, total, ds, (seed + 9) % BG_COUNT); num += 1
-    add_final(prs, content, pal, num, total, ds, (seed + 5) % BG_COUNT)
+        add_data(prs, content.get("chart"), chart_rows(content.get("chart")), pal, num, total, ds, pick_bg(key, seed, len(slides) + 2, "content")); num += 1
+    add_final(prs, content, pal, num, total, ds, pick_bg(key, seed, len(slides) + 3, "hero"))
     buf = io.BytesIO(); prs.save(buf)
     return buf.getvalue()
 
 
 async def rebuild_and_send(update, context, s):
     if not s.last_content or s.last_imgs is None:
-        await update.message.reply_text("❌ Нет данных"); return
+        await update.effective_chat.send_message("❌ Нет данных для пересборки"); return
     try:
         data = build_pptx(s.last_content, s, s.last_imgs, s.last_title_img)
         name = re.sub(r"[^\w\- ]+", "", s.topic).strip()[:40] or "presentation"
@@ -1380,11 +1453,11 @@ async def rebuild_and_send(update, context, s):
                                         caption="✅ Обновлено 👆")
     except Exception as e:
         log.exception("rebuild failed")
-        await update.message.reply_text("😔 Ошибка: " + str(e)[:200])
+        await update.effective_chat.send_message("😔 Ошибка: " + str(e)[:200])
 
 
-STAGES = ["🧠 GigaChat пишет текст…", "🖼 Ищу точные фото…", "🎨 Оформляю слайды и донат…",
-          "📦 Готовлю файл…", "✅ Презентация готова!"]
+STAGES = ["🧠 GigaChat пишет текст…", "🖼 Ищу точные фото (7 источников параллельно)…",
+          "🎨 Подбираю обои под тему…", "📦 Готовлю файл…", "✅ Презентация готова!"]
 
 
 async def stage(m, i):
@@ -1512,6 +1585,8 @@ async def generate_simple_flow(update, context, s):
                 kb.append(row); row = []
         if row:
             kb.append(row)
+        kb.append([InlineKeyboardButton("🎭 Другой фон", callback_data="bg"),
+                   InlineKeyboardButton("🎲 Случайная тема", callback_data="rand")])
         kb.append([InlineKeyboardButton("🔄 Перегенерировать", callback_data="regen")])
         await context.bot.send_message(cid, "✏️ Номер слайда = новый заголовок:", reply_markup=InlineKeyboardMarkup(kb))
         await stage(status, 4)
