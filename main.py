@@ -31,7 +31,7 @@ from telegram.ext import (
 logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
 log = logging.getLogger("presentation-bot")
 
-VER = "35"
+VER = "36"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 GIGACHAT_CLIENT_ID = os.getenv("GIGACHAT_CLIENT_ID", "")
@@ -49,7 +49,7 @@ COMMONS_API = "https://commons.wikimedia.org/w/api.php"
 WIKI_API = "https://ru.wikipedia.org/w/api.php"
 EN_WIKI_API = "https://en.wikipedia.org/w/api.php"
 OPENVERSE_API = "https://api.openverse.org/v1/images/"
-HTTP_HEADERS = {"User-Agent": "presentation-bot/10.0 (telegram bot)"}
+HTTP_HEADERS = {"User-Agent": "presentation-bot/11.0 (telegram bot)"}
 
 COUNTS = (3, 5, 7, 10, 12, 15)
 
@@ -178,7 +178,6 @@ def auto_style(topic):
     return pool[zlib.crc32((topic or "").encode("utf-8")) % len(pool)]
 
 
-# Умные пулы обоев под тему: hero = титул/финал, content = остальные
 HERO_BG = [0, 1, 9, 10, 15, 20, 25, 29, 33]
 SUBTLE_BG = [3, 4, 6, 8, 11, 12, 14, 16, 18, 19, 23, 26, 28, 30, 31, 32, 34]
 THEME_BG = {
@@ -300,8 +299,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
         "Привет! Я делаю презентации .pptx строго по твоему запросу.\n\n"
         "• Короткое сообщение = тема\n• Длинный текст (220+ символов) = презентация по нему\n"
-        "• 31 тема, умные обои под тему, донат-диаграммы, точные фото\n"
-        "• После генерации: 🎭 другой фон, 🎲 случайная тема\n\n"
+        "• Нет фото? Место займёт карточка с подробностями, а не пустота\n\n"
         + st + "\n\n(версия " + VER + ")")
 
 
@@ -445,23 +443,24 @@ THE USER'S REQUEST (build EXACTLY about this):
 
 JSON:
 {
-  "title": "clean title preserving exact meaning",
+  "title": "clean title preserving exact meaning, max 6 words",
   "subtitle": "one catchy phrase",
   "img": "3-5 ENGLISH words, concrete visual scene for title",
   "intro": "2-3 engaging sentences",
   "slides": [ EXACTLY __COUNT__ objects:
     {
-      "title": "2-5 words SPECIFIC",
+      "title": "2-4 words SPECIFIC, short",
       "lead": "ONE compelling sentence",
       "img": "EXACT English name of the visual subject of THIS slide, 3-6 words",
       "bullets": ["exactly 4 strings, 10-18 words each, REAL facts/numbers/examples about THIS slide"],
+      "details": ["2-3 strings, 8-16 words each, EXTRA interesting details about this slide (used when no photo)"],
       "scheme": ["3-4 short strings, 3-7 words each, logical steps or types"],
       "fact": "one surprising fact, max 20 words",
       "speaker_notes": "2-3 sentences for the presenter"
     }
   ],
   "stats": [3 objects: "value" includes unit or % in __LANG__, "label" explains],
-  "chart": {"title": "specific subject title", "type": "pie or bar",
+  "chart": {"title": "specific subject title, max 7 words", "type": "pie or bar",
             "data": [4-6 objects concrete "label" + numeric "value"],
             "chart_note": "one sentence: what is measured, values are illustrative estimates"},
   "takeaways": ["3 short final key messages, max 10 words each"],
@@ -471,7 +470,7 @@ JSON:
 RULES:
 1. All text in __LANG__ (img fields English). Units inside stats values also in __LANG__.
 2. Absurd/fictional topics: invent consistent playful details ABOUT EXACTLY the topic, never substitute.
-3. Titles specific; bullets concrete with numbers/names/examples.
+3. Titles SHORT and specific; bullets concrete with numbers/names/examples.
 4. EXACTLY __COUNT__ slides."""
 
 
@@ -555,9 +554,9 @@ async def ask_gigachat(prompt):
             {"role": "user", "content": prompt}]
     last = "no models"
     for model in cands:
-        pay = {"model": model, "messages": msgs, "temperature": 0.4, "max_tokens": 5000}
+        pay = {"model": model, "messages": msgs, "temperature": 0.4, "max_tokens": 6000}
         try:
-            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120)) as sess:
+            async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=150)) as sess:
                 async with sess.post(GIGACHAT_API_BASE + "/chat/completions", json=pay,
                                      headers={"Authorization": "Bearer " + token,
                                               "Content-Type": "application/json"}, ssl=GIGACHAT_SSL) as r:
@@ -651,8 +650,9 @@ async def wiki_fallback(s):
             bl = [x for x in ss if 25 < len(x) < 210][:4]
             if len(bl) < 2:
                 bl += [x for x in good if x not in bl][:2 - len(bl)]
-            slides.append({"title": st[i][:70], "lead": bl[0][:140] if bl else st[i],
+            slides.append({"title": st[i][:40], "lead": bl[0][:140] if bl else st[i],
                            "img": art + " " + st[i], "bullets": bl[:4],
+                           "details": bl[4:6] or bl[1:3],
                            "scheme": [b[:50] for b in bl[:4]], "fact": "",
                            "speaker_notes": "Раздел «" + st[i] + "»."})
     if len(slides) < 3:
@@ -668,7 +668,8 @@ async def wiki_fallback(s):
                 bl += [x for x in good if x not in bl][:2 - len(bl)]
             t = titles[i] if i < len(titles) else "Аспект " + str(i + 1)
             slides.append({"title": t, "lead": bl[0][:140] if bl else t, "img": art + " " + t,
-                           "bullets": bl[:4], "scheme": [b[:50] for b in bl[:4]], "fact": "",
+                           "bullets": bl[:4], "details": bl[1:3],
+                           "scheme": [b[:50] for b in bl[:4]], "fact": "",
                            "speaker_notes": "Тема «" + t + "»."})
     return {"title": s.topic, "subtitle": "По материалам открытых источников", "img": art,
             "intro": "Обзор по запросу «" + s.topic + "».", "slides": slides,
@@ -689,6 +690,18 @@ def prepare_image(raw, w=900, h=600, q=85):
     img = img.resize((w, h), Image.LANCZOS)
     o = io.BytesIO(); img.save(o, format="JPEG", quality=q)
     return o.getvalue()
+
+
+def _ugly_bg(raw):
+    try:
+        im = Image.open(io.BytesIO(raw)).convert("RGB").resize((48, 48))
+        px = list(im.getdata())
+        n = len(px) or 1
+        mag = sum(1 for r, g, b in px if r > 140 and b > 140 and g < 110)
+        grn = sum(1 for r, g, b in px if g > 140 and r < 110 and b < 110)
+        return mag / n > 0.22 or grn / n > 0.30
+    except Exception:
+        return False
 
 
 def _ptoks(t):
@@ -727,6 +740,8 @@ async def _dl(sess, url, q=85):
             raw = await r.read()
         if not raw or len(raw) < 5000:
             return None
+        if _ugly_bg(raw):
+            return None
         return prepare_image(raw, q=q)
     except Exception:
         return None
@@ -736,6 +751,7 @@ async def fetch_img(query, ru_title=None, q=85):
     qt = _ptoks(query)
     rt = _ptoks(ru_title) if ru_title else []
     qwords = re.findall(r"[a-z]{3,}", (query or "").lower())
+    ruwords = re.findall(r"[а-яё]{3,}", (ru_title or "").lower())
     need = 2 if len(qt) >= 3 else 1
     cands = []
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=6, connect=3), headers=HTTP_HEADERS) as sess:
@@ -825,6 +841,8 @@ async def fetch_img(query, ru_title=None, q=85):
         if qwords:
             jobs.append(commons("filetype:bitmap " + " ".join("intitle:" + t for t in qwords[:3]), 3))
         jobs.append(commons("filetype:bitmap " + query, 0))
+        if ruwords:
+            jobs.append(commons("filetype:bitmap " + " ".join(ruwords[:3]), 0))
         jobs.append(wiki_gen(EN_WIKI_API, query, qt, 1))
         if ru_title:
             jobs.append(wiki_gen(WIKI_API, ru_title, rt, 0))
@@ -837,7 +855,7 @@ async def fetch_img(query, ru_title=None, q=85):
             if isinstance(o, list):
                 cands.extend(o)
     if not cands:
-        log.info("img NONE for %s -> abstract", query)
+        log.info("img NONE for %s -> detail card", query)
         return None
     cands.sort(key=lambda x: -x[0])
     seen = set()
@@ -1030,13 +1048,13 @@ def draw_bg(sl, pal, v):
         deco(sl, PA, 9.6, -0.6, 4.4, 1.2, a, 26); deco(sl, PA, -0.8, 6.4, 4.4, 1.2, a2, 26)
 
 
-def est_lines(t, w, sz, f=0.52):
+def est_lines(t, w, sz, f=0.55):
     cpl = max(8, int(w * 72 / (sz * f)))
     return max(1, math.ceil(len(str(t)) / cpl))
 
 
 def one_line_size(t, w, base, mn=18):
-    return max(mn, min(base, int(w * 72 / (max(len(str(t)), 1) * 0.55))))
+    return max(mn, min(base, int(w * 72 / (max(len(str(t)), 1) * 0.62))))
 
 
 def fit_bullets(bl, w, zh):
@@ -1090,7 +1108,7 @@ def trunc(t, n):
 
 
 def fit_fs(t, w, hpt, base, mn=10):
-    cpl = max(1, int(w * 72 / (base * 0.55)))
+    cpl = max(1, int(w * 72 / (base * 0.60)))
     lines = max(1, len(str(t)) // cpl + 1)
     est = lines * base * 1.3
     return base if est <= hpt else max(mn, int(base * hpt / est))
@@ -1177,11 +1195,25 @@ def footer(sl, pal, num, total, ds):
            al=PP_ALIGN.RIGHT, font=pal["bfont"])
 
 
-def add_abstract_visual(sl, pal, x, y, w, h):
-    add_rr(sl, x, y, w, h, mix(pal["accent"], pal["bg"], 0.75))
-    deco(sl, MSO_SHAPE.OVAL, x + w * 0.45, y - h * 0.2, w * 0.8, w * 0.8, pal["accent"], 35)
-    deco(sl, MSO_SHAPE.OVAL, x - w * 0.3, y + h * 0.5, w * 0.7, w * 0.7, pal["accent2"], 30)
-    deco(sl, MSO_SHAPE.DONUT, x + w * 0.2, y + h * 0.25, w * 0.5, w * 0.5, pal["text"], 12)
+def add_detail_card(sl, pal, x, y, w, h, item):
+    add_rr(sl, x, y, w, h, pal["panel"], pal["accent"], Pt(1.5))
+    add_tb(sl, x + 0.15, y + 0.12, w - 0.3, 0.3, "📌 Подробности", 13, pal["accent"], True, font=pal["bfont"])
+    det = [str(d).strip() for d in (item.get("details") or []) if len(str(d).strip()) >= 8][:3]
+    if not det:
+        cand = [str(item.get("fact") or ""), str(item.get("lead") or "")]
+        det = [c for c in cand if len(c) >= 8][:2]
+    if not det:
+        det = clean_bullets(item.get("bullets"), 2)
+    yy = y + 0.5
+    avail = h - 0.6
+    per = avail / max(len(det), 1)
+    for d in det:
+        sz = 11.5
+        maxlines = max(1, int(per * 72 / (sz * 1.25)))
+        if est_lines(d, w - 0.35, sz) > maxlines:
+            d = trunc(d, int((w - 0.35) * 72 / (sz * 0.55)) * maxlines)
+        add_tb(sl, x + 0.15, yy, w - 0.3, per - 0.05, "• " + d, sz, pal["text"], font=pal["bfont"], ls=1.2)
+        yy += per
 
 
 def add_title(prs, content, pal, s, img, ds, variant, total):
@@ -1191,7 +1223,7 @@ def add_title(prs, content, pal, s, img, ds, variant, total):
     sub = str(content.get("subtitle") or "")
     intro = str(content.get("intro") or "")
     if img:
-        ts = one_line_size(title, 7.0, 52, 26)
+        ts = one_line_size(title, 6.6, 52, 24)
         add_tb(sl, 0.8, 1.15, 7.0, 2.8, title, ts, pal["text"], True, font=pal["hfont"], ls=1.1)
         add_rect(sl, 0.85, 4.05, 3.2, 0.08, pal["accent"])
         if sub:
@@ -1204,7 +1236,7 @@ def add_title(prs, content, pal, s, img, ds, variant, total):
         add_rect(sl, 8.14, 0.94, 4.72, 5.32, pal["accent"])
         sl.shapes.add_picture(io.BytesIO(img), Inches(8.2), Inches(1.0), width=Inches(4.6), height=Inches(5.2))
     else:
-        ts = one_line_size(title, 11.5, 54, 28)
+        ts = one_line_size(title, 11.0, 54, 26)
         add_tb(sl, 0.9, 1.7, 11.5, 2.8, title, ts, pal["text"], True, al=PP_ALIGN.CENTER, font=pal["hfont"], ls=1.1)
         add_rect(sl, 5.0, 4.6, 3.3, 0.08, pal["accent"])
         if sub:
@@ -1231,10 +1263,10 @@ def add_content(prs, item, pal, num, total, img, ds, variant):
     hb = sl.shapes.add_textbox(Inches(0.5), Inches(0.22), Inches(12.5), Inches(0.9))
     htf = hb.text_frame; htf.word_wrap = True
     hp = htf.paragraphs[0]
-    hs = one_line_size(title, 11.6, 34, 20)
+    hs = one_line_size(title, 11.0, 34, 18)
     r1 = hp.add_run(); r1.text = "{:02d}  ".format(num - 1)
     r1.font.size = Pt(hs); r1.font.bold = True; r1.font.color.rgb = pal["accent"]; r1.font.name = pal["hfont"]
-    r2 = hp.add_run(); r2.text = trunc(title, 58)
+    r2 = hp.add_run(); r2.text = trunc(title, 46)
     r2.font.size = Pt(hs); r2.font.bold = True; r2.font.color.rgb = pal["text"]; r2.font.name = pal["hfont"]
     add_rect(sl, 0.55, 1.14, 2.8, 0.06, pal["accent"])
     lead_h = est_lines(lead, 12.2, 16) * 16 * 1.3 / 72 if lead else 0
@@ -1252,7 +1284,7 @@ def add_content(prs, item, pal, num, total, img, ds, variant):
         zone_end = 5.74 if fact else 6.9
     zone_h = max(1.2, zone_end - body_y)
     bw = 7.9
-    cap = int(bw * 72 / (12 * 0.52)) * 2
+    cap = int(bw * 72 / (12 * 0.55)) * 2
     bullets = [trunc(b, cap) for b in bullets]
     bsz = fit_bullets(bullets, bw, zone_h)
     if bullets:
@@ -1271,7 +1303,7 @@ def add_content(prs, item, pal, num, total, img, ds, variant):
         add_rect(sl, 8.75, body_y - 0.03, 4.06, ih + 0.06, pal["accent"])
         sl.shapes.add_picture(io.BytesIO(img), Inches(8.78), Inches(body_y), width=Inches(4.0), height=Inches(ih))
     else:
-        add_abstract_visual(sl, pal, 8.78, body_y, 4.0, ih)
+        add_detail_card(sl, pal, 8.78, body_y, 4.0, min(3.6, zone_h - 0.05), item)
     if fact and fact_y is not None:
         add_rr(sl, 0.5, fact_y, 12.3, fact_h, pal["panel"], pal["accent2"], Pt(1.2))
         add_rect(sl, 0.5, fact_y, 0.09, fact_h, pal["accent"])
@@ -1355,10 +1387,11 @@ def add_data(prs, chart, rows, pal, num, total, ds, variant):
     note = str(chart.get("chart_note") or "").strip()
     if not note:
         note = "Оценочные доли по теме «" + (subject or "презентация") + "», для наглядности."
-    add_tb(sl, 0.6, 0.3, 12.1, 0.8, trunc(str(chart.get("title") or "Данные в цифрах"), 55),
-           36, pal["text"], True, font=pal["hfont"])
+    ctitle = trunc(str(chart.get("title") or "Данные в цифрах"), 48)
+    add_tb(sl, 0.6, 0.3, 12.1, 0.8, ctitle, one_line_size(ctitle, 12.0, 36, 20),
+           pal["text"], True, font=pal["hfont"])
     add_rect(sl, 0.62, 1.15, 2.4, 0.06, pal["accent"])
-    add_tb(sl, 0.62, 1.28, 12.0, 0.4, trunc(note, 110), 14, pal["muted"], ital=True, font=pal["bfont"])
+    add_tb(sl, 0.62, 1.30, 12.0, 0.4, trunc(note, 110), 14, pal["muted"], ital=True, font=pal["bfont"])
     tsum = sum(v for _, v in rows)
     vmax = max(v for _, v in rows)
     ll, lv = max(rows, key=lambda r: r[1])
@@ -1456,8 +1489,8 @@ async def rebuild_and_send(update, context, s):
         await update.effective_chat.send_message("😔 Ошибка: " + str(e)[:200])
 
 
-STAGES = ["🧠 GigaChat пишет текст…", "🖼 Ищу точные фото (7 источников параллельно)…",
-          "🎨 Подбираю обои под тему…", "📦 Готовлю файл…", "✅ Презентация готова!"]
+STAGES = ["🧠 GigaChat пишет текст…", "🖼 Ищу точные фото…", "🎨 Подбираю обои под тему…",
+          "📦 Готовлю файл…", "✅ Презентация готова!"]
 
 
 async def stage(m, i):
@@ -1477,6 +1510,8 @@ def make_stub(s):
                             "Ключевые понятия и определения темы «" + t + "»",
                             "Контекст и история появления «" + t + "»",
                             "Какие вопросы о «" + t + "» разберём дальше"],
+                 "details": ["Тема «" + t + "» встречается чаще, чем кажется",
+                            "Понимание «" + t + "» помогает принимать решения"],
                  "scheme": ["Определение термина", "Контекст темы", "План разбора"],
                  "fact": "", "speaker_notes": "Представьте тему «" + t + "»."},
                 {"title": "Главные стороны «" + t + "»", "lead": "Основные аспекты темы", "img": s.topic + " details",
@@ -1484,6 +1519,8 @@ def make_stub(s):
                             "Второй компонент «" + t + "» на практике",
                             "Третий фактор развития «" + t + "»",
                             "Как части «" + t + "» связаны между собой"],
+                 "details": ["Каждая сторона «" + t + "» усиливает остальные",
+                            "Вместе они дают целостную картину"],
                  "scheme": ["Анализ компонентов", "Взаимосвязи", "Системный взгляд"],
                  "fact": "", "speaker_notes": "Раскройте аспекты «" + t + "»."},
                 {"title": "«" + t + "» в реальной жизни", "lead": "Применение и примеры", "img": s.topic + " application",
@@ -1491,6 +1528,8 @@ def make_stub(s):
                             "Примеры и кейсы по теме «" + t + "»",
                             "Какой эффект даёт «" + t + "»",
                             "Кому важно понимать «" + t + "»"],
+                 "details": ["Примеры «" + t + "» есть в любой отрасли",
+                            "Эффект заметен уже через неделю применения"],
                  "scheme": ["Теория к практике", "Примеры", "Масштабирование"],
                  "fact": "", "speaker_notes": "Приведите примеры по «" + t + "»."},
                 {"title": "Выводы по «" + t + "»", "lead": "Итоги рассмотрения", "img": s.topic,
@@ -1498,6 +1537,8 @@ def make_stub(s):
                             "Что запомнить о «" + t + "»",
                             "Куда развивается тема «" + t + "»",
                             "Как применить знания о «" + t + "»"],
+                 "details": ["Знания о «" + t + "» легко применить сегодня",
+                            "Дальнейшее изучение даст ещё больше пользы"],
                  "scheme": ["Обобщение", "Перспективы", "Призыв к действию"],
                  "fact": "", "speaker_notes": "Подведите итог по «" + t + "»."}],
             "stats": [], "chart": None,
@@ -1564,9 +1605,9 @@ async def generate_simple_flow(update, context, s):
         secs = int(time.monotonic() - t0)
         words = sum(len(str(b).split()) for x in slides for b in x.get("bullets", []))
         cap = "✅ Готово за " + str(secs) + "с!\n🎨 " + PALETTE_NAMES.get(resolve_style(s), "")
-        cap += " | 🖼 " + str(pics) + " точных фото"
+        cap += " | 🖼 " + str(pics) + " фото"
         if ph:
-            cap += " | 🎭 " + str(ph) + " абстрактных панелей"
+            cap += " | 📌 " + str(ph) + " карточек-подробностей"
         cap += " | 📝 " + str(words) + " слов\nv" + VER + " | " + str(total) + " слайдов | "
         cap += "{:.1f}".format(mb) + " MB"
         if use_chart:
