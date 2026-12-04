@@ -1,4 +1,4 @@
-python-telegram-bot==21.6
-python-pptx==1.0.2
-openai==1.55.3
-aiohttp==3.10.10
+aiohttp>=3.9,<4
+Pillow>=10.0,<12
+python-pptx>=0.6.23,<2
+python-telegram-bot>=21.0,<23
