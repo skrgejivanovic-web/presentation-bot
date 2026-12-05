@@ -29,7 +29,7 @@ logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", le
 logging.getLogger("httpx").setLevel(logging.WARNING)  # чтобы токен бота не попадал в логи
 log = logging.getLogger("presentation-bot")
 
-VER = "50"
+VER = "51"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 GIGACHAT_AUTH_KEY = os.getenv("GIGACHAT_AUTH_KEY", "")
@@ -327,13 +327,17 @@ PLAN_PROMPT = """Составь план презентации.
 Нужно РОВНО {n} содержательных слайдов с логикой: введение в тему -> главное по существу -> примеры и применение -> итог.
 Заголовки не повторяются и не похожи друг на друга.
 
-Поля "image" - запрос для поиска фотографии НА АНГЛИЙСКОМ, 2-3 слова: конкретный видимый объект или место
-(хорошо: "roman colosseum", "chef cooking pasta"; плохо: "success", "main idea").
+Поля "image" - запрос для поиска фотографии НА АНГЛИЙСКОМ, 1-3 слова: только то, что можно увидеть на фото
+и что прямо связано с темой (для темы о бургерах: "cheeseburger", "french fries", "vegetable salad").
+Запрещены абстрактные слова: health, danger, risk, impact, conclusion, success, concept.
+Даже для слайдов с выводами называй предмет темы.
+Поле "subject" - главный видимый предмет всей темы, 1-2 слова на английском (например "hamburger").
 
 Ответ строго в JSON:
 {{"title": "название презентации до 7 слов",
 "subtitle": "поясняющая фраза до 12 слов",
 "image": "english photo query for the whole topic",
+"subject": "main visible object",
 "slides": [{{"title": "заголовок до 6 слов", "focus": "о чём этот слайд, одно предложение", "image": "english photo query", "image_alt": "another simpler english query"}}],
 "takeaways": ["три главных вывода, каждый до 10 слов"],
 "conclusion": "заключительная мысль, 1-2 предложения"}}"""
@@ -423,6 +427,7 @@ async def generate_content(s, progress):
         "title": clamp(plan.get("title") or s.topic, 70),
         "subtitle": clamp(plan.get("subtitle"), 110),
         "image": clean(plan.get("image")),
+        "subject": clean(plan.get("subject")),
         "slides": slides,
         "takeaways": [clamp(t, 90) for t in takeaways if clean(t)][:3],
         "conclusion": clamp(plan.get("conclusion"), 220),
@@ -437,6 +442,36 @@ async def generate_content(s, progress):
 
 BAD_WORDS = re.compile(r"\b(logo|icon|map|diagram|chart|graph|flag|coat of arms|poster|screenshot|scheme|"
                        r"schema|stamp|certificate|document|page|nude|naked)\b", re.I)
+
+
+# слова, по которым нельзя судить о содержимом фото
+VAGUE = set("""the and for with from into photo image picture health healthy unhealthy danger dangerous risk
+effect effects impact influence negative positive conclusion summary concept idea benefit benefits harm
+problem high low modern new old good bad control quality choice option options alternative alternatives
+increase reduce disease sign warning main person people human body life day""".split())
+# такие снимки берём, только если их прямо просили
+UNWANTED = ("portrait", "painting", "drawing", "illustration", "engraving", "premiere", "construction")
+
+
+def keywords(query):
+    return [w for w in re.findall(r"[a-zа-яё]{3,}", query.lower()) if w not in VAGUE]
+
+
+def has_word(word, text):
+    if len(word) > 3 and word.endswith("s"):
+        word = word[:-1]
+    if len(word) >= 5:
+        return word in text  # "burger" найдётся и в "hamburgers"
+    return re.search(r"\b%s(s|es)?\b" % re.escape(word), text) is not None
+
+
+def relevance(query, about):
+    """Сколько слов запроса есть в названии, тегах или категориях фото. 0 = не по теме."""
+    words, query, about = keywords(query), query.lower(), about.lower().replace("_", " ")
+    if not words or any(u in about and u not in query for u in UNWANTED):
+        return 0
+    hits = sum(1 for w in words if has_word(w, about))
+    return hits if hits >= (2 if len(words) >= 3 else 1) else 0
 
 
 async def get_json(sess, url, params, headers=None):
@@ -455,12 +490,18 @@ async def get_json(sess, url, params, headers=None):
     return {}
 
 
-def candidate(url, title, credit, width=0, height=0):
+def candidate(url, title, credit, width=0, height=0, about=None):
     if not url or BAD_WORDS.search(title.replace("_", " ")):
         return None
     if width and height and (width < 700 or height < 450 or not 0.65 <= width / height <= 2.6):
         return None
-    return {"url": url, "credit": credit}
+    return {"url": url, "credit": credit, "about": about}
+
+
+def only_relevant(query, found):
+    """Отсеивает лишнее, лучшие совпадения ставит первыми. Pexels (about=None) ищет точно сам."""
+    scored = [(1 if c["about"] is None else relevance(query, c["about"]), c) for c in found if c]
+    return [c for score, c in sorted(scored, key=lambda x: -x[0]) if score]
 
 
 async def search_pexels(sess, query):
@@ -473,13 +514,13 @@ async def search_pexels(sess, query):
         src = p.get("src") or {}
         out.append(candidate(src.get("large2x") or src.get("large"), "",
                              "%s / Pexels, %s" % (p.get("photographer", ""), p.get("url", ""))))
-    return [c for c in out if c]
+    return only_relevant(query, out)
 
 
 async def search_commons(sess, query):
     data = await get_json(sess, COMMONS_API, {
         "action": "query", "format": "json", "generator": "search", "gsrnamespace": "6",
-        "gsrsearch": "filetype:bitmap " + query, "gsrlimit": "20",
+        "gsrsearch": "filetype:bitmap " + query, "gsrlimit": "50",
         "prop": "imageinfo", "iiprop": "url|mime|size|extmetadata", "iiurlwidth": "1280"})
     pages = ((data.get("query") or {}).get("pages") or {}).values()
     out = []
@@ -492,8 +533,9 @@ async def search_commons(sess, query):
         lic = (meta.get("LicenseShortName") or {}).get("value", "")
         out.append(candidate(info.get("thumburl") or info.get("url"), page.get("title", ""),
                              "%s, %s, %s" % (author or "Wikimedia Commons", lic, info.get("descriptionurl", "")),
-                             info.get("width", 0), info.get("height", 0)))
-    return [c for c in out if c]
+                             info.get("width", 0), info.get("height", 0),
+                             about="%s | %s" % (page.get("title", ""), (meta.get("Categories") or {}).get("value", ""))))
+    return only_relevant(query, out)
 
 
 async def search_openverse(sess, query):
@@ -502,9 +544,11 @@ async def search_openverse(sess, query):
     for x in data.get("results") or []:
         credit = "%s, CC %s, %s" % (x.get("creator") or "Openverse", str(x.get("license", "")).upper(),
                                     x.get("foreign_landing_url", ""))
+        tags = " | ".join(str(tag.get("name", "")) for tag in x.get("tags") or [])
         out.append(candidate(x.get("url"), str(x.get("title", "")), credit,
-                             x.get("width") or 0, x.get("height") or 0))
-    return [c for c in out if c]
+                             x.get("width") or 0, x.get("height") or 0,
+                             about="%s | %s" % (x.get("title", ""), tags)))
+    return only_relevant(query, out)
 
 
 async def search_wikipedia(sess, query):
@@ -519,8 +563,9 @@ async def search_wikipedia(sess, query):
         url = (page.get("thumbnail") or {}).get("source", "")
         if ".svg" in url.lower():
             continue
-        out.append(candidate(url, page.get("pageimage", ""), "Wikipedia: " + page.get("title", "")))
-    return [c for c in out if c]
+        out.append(candidate(url, page.get("pageimage", ""), "Wikipedia: " + page.get("title", ""),
+                             about="%s | %s" % (page.get("title", ""), page.get("pageimage", ""))))
+    return only_relevant(query, out)
 
 
 def normalize_photo(raw):
@@ -575,8 +620,6 @@ class PhotoFinder:
 
     async def find(self, queries, deadline):
         queries = [q for q in dict.fromkeys(clean(q) for q in queries) if q]
-        # короткий вариант запроса помогает, когда полный ничего не нашёл
-        queries += [" ".join(q.split()[-2:]) for q in queries if len(q.split()) > 2]
         for query in queries:
             for source in (search_pexels, search_commons, search_openverse, search_wikipedia):
                 if time.monotonic() > deadline:
@@ -605,10 +648,11 @@ class PhotoFinder:
 
 async def collect_images(content, topic, skip=0):
     """Порядок: обложка, затем по одному фото на каждый содержательный слайд, план и финал."""
-    general = content.get("image") or topic
-    jobs = [[general, topic]]
-    jobs += [[sl["image"], sl["image_alt"], sl["title"], general] for sl in content["slides"]]
-    jobs += [[general, topic], [general, topic]]  # план и финальный слайд
+    # если по запросу слайда ничего подходящего нет, берём другое фото главного предмета темы
+    general = [content.get("image") or topic, content.get("subject") or topic]
+    jobs = [general]
+    jobs += [[sl["image"], sl["image_alt"]] + general[::-1] for sl in content["slides"]]
+    jobs += [general, general]  # план и финальный слайд
     deadline = time.monotonic() + 100
     timeout = aiohttp.ClientTimeout(total=15, connect=6)
     async with aiohttp.ClientSession(timeout=timeout, headers=HTTP_HEADERS) as sess:
