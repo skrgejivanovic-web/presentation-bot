@@ -29,7 +29,7 @@ logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", le
 logging.getLogger("httpx").setLevel(logging.WARNING)  # чтобы токен бота не попадал в логи
 log = logging.getLogger("presentation-bot")
 
-VER = "51"
+VER = "52"
 
 BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
 GIGACHAT_AUTH_KEY = os.getenv("GIGACHAT_AUTH_KEY", "")
@@ -330,6 +330,7 @@ PLAN_PROMPT = """Составь план презентации.
 Поля "image" - запрос для поиска фотографии НА АНГЛИЙСКОМ, 1-3 слова: только то, что можно увидеть на фото
 и что прямо связано с темой (для темы о бургерах: "cheeseburger", "french fries", "vegetable salad").
 Запрещены абстрактные слова: health, danger, risk, impact, conclusion, success, concept.
+Запрещено искать болезни, пациентов, части тела и травмы: для слайдов о вреде и здоровье называй предметы темы.
 Даже для слайдов с выводами называй предмет темы.
 Поле "subject" - главный видимый предмет всей темы, 1-2 слова на английском (например "hamburger").
 
@@ -474,6 +475,20 @@ def relevance(query, about):
     return hits if hits >= (2 if len(words) >= 3 else 1) else 0
 
 
+# недопустимое содержимое: проверяются запрос, название, категории, теги и описание фото
+BLOCKED = re.compile(
+    r"nude|nudity|naked|topless|genital|penis|breast|erotic|porn|sexual|patholog|disease|disorder|syndrome|"
+    r"patient|symptom|lesion|tumou?r|cancer|wound|injur|surgery|autopsy|corpse|cadaver|dead bod|death|"
+    r"deformi|edema|oedema|beri.?beri|leprosy|smallpox|rash|ulcer|obes|overweight|anatom|medical photograph|"
+    r"war crime|holocaust|execution|massacre|victim", re.I)
+
+
+def is_colour(img):
+    """False для чёрно-белых снимков и сканов старых книг."""
+    s = img.convert("RGB").resize((64, 64)).convert("HSV").getchannel("S").tobytes()
+    return sum(1 for v in s if v > 40) / len(s) > 0.08
+
+
 async def get_json(sess, url, params, headers=None):
     for attempt in range(2):
         try:
@@ -491,7 +506,8 @@ async def get_json(sess, url, params, headers=None):
 
 
 def candidate(url, title, credit, width=0, height=0, about=None):
-    if not url or BAD_WORDS.search(title.replace("_", " ")):
+    text = ("%s %s" % (title, about or "")).replace("_", " ")
+    if not url or BAD_WORDS.search(title.replace("_", " ")) or BLOCKED.search(text):
         return None
     if width and height and (width < 700 or height < 450 or not 0.65 <= width / height <= 2.6):
         return None
@@ -512,7 +528,7 @@ async def search_pexels(sess, query):
     out = []
     for p in data.get("photos") or []:
         src = p.get("src") or {}
-        out.append(candidate(src.get("large2x") or src.get("large"), "",
+        out.append(candidate(src.get("large2x") or src.get("large"), str(p.get("alt") or ""),
                              "%s / Pexels, %s" % (p.get("photographer", ""), p.get("url", ""))))
     return only_relevant(query, out)
 
@@ -531,6 +547,9 @@ async def search_commons(sess, query):
         meta = info.get("extmetadata") or {}
         author = re.sub(r"<[^>]+>", "", str((meta.get("Artist") or {}).get("value", ""))).strip()[:80]
         lic = (meta.get("LicenseShortName") or {}).get("value", "")
+        description = str((meta.get("ImageDescription") or {}).get("value", ""))
+        if BLOCKED.search(description):
+            continue
         out.append(candidate(info.get("thumburl") or info.get("url"), page.get("title", ""),
                              "%s, %s, %s" % (author or "Wikimedia Commons", lic, info.get("descriptionurl", "")),
                              info.get("width", 0), info.get("height", 0),
@@ -574,6 +593,8 @@ def normalize_photo(raw):
         return None
     img = ImageOps.exif_transpose(img).convert("RGB")
     if img.width < 500 or img.height < 320:
+        return None
+    if not is_colour(img):
         return None
     img.thumbnail((1600, 1600), Image.LANCZOS)
     out = io.BytesIO()
@@ -619,7 +640,7 @@ class PhotoFinder:
         return self.cache[key]
 
     async def find(self, queries, deadline):
-        queries = [q for q in dict.fromkeys(clean(q) for q in queries) if q]
+        queries = [q for q in dict.fromkeys(clean(q) for q in queries) if q and not BLOCKED.search(q)]
         for query in queries:
             for source in (search_pexels, search_commons, search_openverse, search_wikipedia):
                 if time.monotonic() > deadline:
@@ -716,7 +737,7 @@ def crop_photo(data, width_in, height_in, shade=None, color=None, vertical=False
 # ======================= ВЁРСТКА PPTX =======================
 
 def line_count(text, width_in, size, bold=False):
-    per_line = max(4, int(width_in * 72 / (size * (0.58 if bold else 0.53))))
+    per_line = max(4, int(width_in * 72 / (size * (0.62 if bold else 0.58))))
     lines, used = 1, 0
     for word in str(text).split():
         need = len(word) + (1 if used else 0)
@@ -855,7 +876,7 @@ class Deck:
         self.box(s, x, 1.87, 1.2, 0.08, self.accent)
         self.paragraph(s, x, 2.15, w, 0.75, item["lead"], 18, 13, color=self.muted)
         bottom = 5.95 if item["fact"] else 6.95
-        self.bullets(s, x, 3.1, w, bottom - 3.1, item["bullets"])
+        self.bullets(s, x, 3.05, w, bottom - 3.2, item["bullets"])
         self.fact(s, x, 6.1, w, 0.9, item["fact"])
         self.number(s, num, x + w - 0.6)
         self.notes(s, item["notes"], image)
