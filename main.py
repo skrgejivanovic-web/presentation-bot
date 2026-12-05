@@ -1,13 +1,3 @@
-"""Телеграм-бот презентаций: тексты пишет GigaChat, фото берутся из интернета.
-
-Переменные окружения (Render -> Environment):
-  BOT_TOKEN (или TELEGRAM_TOKEN)  - токен бота, обязательно
-  GIGACHAT_AUTH_KEY               - ключ авторизации GigaChat, обязательно
-  GIGACHAT_SCOPE                  - по умолчанию GIGACHAT_API_PERS
-  GIGACHAT_MODEL                  - необязательно: какую модель пробовать первой
-  PEXELS_API_KEY                  - необязательно, но фото станут заметно лучше
-  CONTACT_URL                     - необязательно: ссылка на ваш GitHub (для Wikimedia)
-"""
 
 import asyncio
 import base64
