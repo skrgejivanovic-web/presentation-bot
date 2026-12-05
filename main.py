@@ -1,29 +1,31 @@
+"""Телеграм-бот презентаций: тексты пишет GigaChat, фото берутся из интернета.
 
-# -*- coding: utf-8 -*-
-"""MinePoo: Telegram presentation bot powered by GigaChat and Wikimedia Commons."""
-from __future__ import annotations
+Переменные окружения (Render -> Environment):
+  BOT_TOKEN (или TELEGRAM_TOKEN)  - токен бота, обязательно
+  GIGACHAT_AUTH_KEY               - ключ авторизации GigaChat, обязательно
+  GIGACHAT_SCOPE                  - по умолчанию GIGACHAT_API_PERS
+  GIGACHAT_MODEL                  - необязательно: какую модель пробовать первой
+  PEXELS_API_KEY                  - необязательно, но фото станут заметно лучше
+  CONTACT_URL                     - необязательно: ссылка на ваш GitHub (для Wikimedia)
+"""
 
 import asyncio
 import base64
-import hashlib
-import html
 import io
 import json
 import logging
 import os
+import random
 import re
 import ssl
 import time
 import uuid
 import zlib
-from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Any
-from urllib.parse import quote
 
 import aiohttp
 from aiohttp import web
-from PIL import Image, ImageOps, UnidentifiedImageError
+from PIL import Image, ImageDraw, ImageFilter, ImageOps
 from pptx import Presentation
 from pptx.dml.color import RGBColor
 from pptx.enum.shapes import MSO_SHAPE
@@ -31,1017 +33,1133 @@ from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
 from pptx.util import Inches, Pt
 from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 from telegram.ext import (
-    Application, CallbackQueryHandler, CommandHandler, ContextTypes,
-    MessageHandler, filters,
+    Application, CallbackQueryHandler, CommandHandler, ContextTypes, MessageHandler, filters,
 )
 
-# -----------------------------------------------------------------------------
-# Configuration
-# -----------------------------------------------------------------------------
-VERSION = "50.1"
-BOT_TOKEN = (os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN") or "").strip()
-GIGACHAT_AUTH_KEY = os.getenv("GIGACHAT_AUTH_KEY", "").strip()
-GIGACHAT_SCOPE = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS").strip()
+logging.basicConfig(format="%(asctime)s %(levelname)s %(name)s: %(message)s", level=logging.INFO)
+logging.getLogger("httpx").setLevel(logging.WARNING)  # чтобы токен бота не попадал в логи
+log = logging.getLogger("presentation-bot")
+
+VER = "50"
+
+BOT_TOKEN = os.getenv("BOT_TOKEN") or os.getenv("TELEGRAM_TOKEN", "")
+GIGACHAT_AUTH_KEY = os.getenv("GIGACHAT_AUTH_KEY", "")
+GIGACHAT_SCOPE = os.getenv("GIGACHAT_SCOPE", "GIGACHAT_API_PERS")
+GIGACHAT_MODEL = os.getenv("GIGACHAT_MODEL", "").strip()
+PEXELS_API_KEY = os.getenv("PEXELS_API_KEY", "").strip()
 PORT = int(os.getenv("PORT", "10000"))
 
-OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
-API_BASE = "https://gigachat.devices.sberbank.ru/api/v1"
+GIGACHAT_OAUTH_URL = "https://ngw.devices.sberbank.ru:9443/api/v2/oauth"
+GIGACHAT_API_BASE = "https://gigachat.devices.sberbank.ru/api/v1"
+GIGACHAT_SSL = ssl.create_default_context()
+GIGACHAT_SSL.check_hostname = False
+GIGACHAT_SSL.verify_mode = ssl.CERT_NONE
+
+PEXELS_API = "https://api.pexels.com/v1/search"
 COMMONS_API = "https://commons.wikimedia.org/w/api.php"
-VERIFY_SSL = os.getenv("GIGACHAT_VERIFY_SSL", "false").lower() in {"1", "true", "yes", "on"}
-SSL_CONTEXT = ssl.create_default_context()
-if not VERIFY_SSL:
-    # Kept for compatibility with the original bot's GigaChat connection.
-    # Enable GIGACHAT_VERIFY_SSL=true when certificate verification works in Render.
-    SSL_CONTEXT.check_hostname = False
-    SSL_CONTEXT.verify_mode = ssl.CERT_NONE
+OPENVERSE_API = "https://api.openverse.org/v1/images/"
+WIKI_API = "https://{lang}.wikipedia.org/w/api.php"
+CONTACT = os.getenv("CONTACT_URL") or os.getenv("RENDER_EXTERNAL_URL") or "https://github.com"
+HTTP_HEADERS = {"User-Agent": "PresentationBot/%s (%s) python-aiohttp" % (VER, CONTACT)}
 
-HTTP_HEADERS = {"User-Agent": f"MinePooPresentationBot/{VERSION} (Telegram; Wikimedia Commons)"}
-SLIDE_COUNTS = (3, 5, 7, 10, 12, 15)  # total slides, including cover and conclusion
-MAX_SOURCE_CHARS = 10000
-MAX_IMAGE_BYTES = 15 * 1024 * 1024
-MAX_PPTX_MB = 19
+COUNTS = (3, 5, 7, 10, 12, 15)
 
-logging.basicConfig(
-    level=os.getenv("LOG_LEVEL", "INFO").upper(),
-    format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-)
-log = logging.getLogger("minepoo")
+# ======================= ТЕМЫ ОФОРМЛЕНИЯ =======================
 
-# -----------------------------------------------------------------------------
-# Visual themes
-# -----------------------------------------------------------------------------
-THEMES: dict[str, dict[str, str]] = {
-    "dark": {"label": "🌙 Тёмная", "bg": "151923", "panel": "222B3B", "accent": "55D6BE", "accent2": "8B7CFF", "text": "F5F7FB", "muted": "B9C2D0", "head": "Aptos Display", "body": "Aptos"},
-    "light": {"label": "☀️ Светлая", "bg": "F4F6FA", "panel": "FFFFFF", "accent": "276EF1", "accent2": "16A085", "text": "172033", "muted": "596579", "head": "Aptos Display", "body": "Aptos"},
-    "ocean": {"label": "🌊 Морская", "bg": "082C3A", "panel": "104355", "accent": "46D9C7", "accent2": "58A6FF", "text": "F0FCFF", "muted": "B0D2D9", "head": "Aptos Display", "body": "Aptos"},
-    "sunset": {"label": "🌇 Закат", "bg": "28152D", "panel": "3B2043", "accent": "FF9671", "accent2": "FFD166", "text": "FFF6F0", "muted": "E0C6D2", "head": "Georgia", "body": "Aptos"},
-    "nature": {"label": "🌿 Природа", "bg": "17271D", "panel": "263C2B", "accent": "A3D977", "accent2": "62C6A0", "text": "F4F8EF", "muted": "C2D0B9", "head": "Georgia", "body": "Aptos"},
-    "royal": {"label": "👑 Royal", "bg": "1B1730", "panel": "2B2447", "accent": "EACB78", "accent2": "A68BFA", "text": "FBF7EA", "muted": "CDC5DF", "head": "Georgia", "body": "Aptos"},
-    "neon": {"label": "💚 Неон", "bg": "10151A", "panel": "1B252B", "accent": "4DFFB5", "accent2": "FF5CA8", "text": "F2FFF9", "muted": "B6C9C1", "head": "Aptos Display", "body": "Aptos"},
-    "paper": {"label": "📜 Бумага", "bg": "F1EBDD", "panel": "FFF9ED", "accent": "A94F2A", "accent2": "52735B", "text": "302820", "muted": "766B5E", "head": "Georgia", "body": "Aptos"},
-    "mono": {"label": "⬛ Моно", "bg": "151515", "panel": "242424", "accent": "F3F3F3", "accent2": "9B9B9B", "text": "FFFFFF", "muted": "C0C0C0", "head": "Aptos Display", "body": "Aptos"},
-}
-THEME_WORDS = {
-    "ocean": ("море", "океан", "пляж", "кораб", "sea", "ocean", "beach"),
-    "nature": ("природ", "лес", "растен", "эколог", "животн", "климат", "nature", "forest"),
-    "sunset": ("искусств", "музык", "кино", "театр", "дизайн", "art", "music", "cinema"),
-    "royal": ("бизнес", "финанс", "банк", "инвест", "эконом", "business", "finance"),
-    "neon": ("технолог", "робот", "программ", "нейросет", "компьютер", "ии", "ai", "technology"),
-    "paper": ("истор", "литератур", "культур", "археолог", "history", "literature", "culture"),
-}
 TYPO_FIXES = {
-    "презинтация": "презентация", "интелект": "интеллект",
-    "искуственный": "искусственный", "завтракк": "завтрак",
-    "ужинн": "ужин", "футболл": "футбол", "космас": "космос",
+    "удин": "ужин", "ужинн": "ужин", "завтракк": "завтрак", "обедд": "обед",
+    "интелект": "интеллект", "искуственный": "искусственный", "искусствнный": "искусственный",
+    "презинтация": "презентация", "приготвить": "приготовить",
+    "расказать": "рассказать", "росказать": "рассказать",
+    "касмас": "космос", "космас": "космос", "спотр": "спорт", "футболл": "футбол",
+    "поликлинека": "поликлиника", "больнеца": "больница",
 }
 
+# ключ: (название, фон, панель, акцент, текст, приглушённый, шрифт заголовков)
+THEMES = {
+    "dark": ("🌙 Тёмная", "14161F", "222636", "4CC9F0", "F5F7FA", "B6BDCC", "Calibri"),
+    "light": ("☀️ Светлая", "F7F8FA", "FFFFFF", "2563EB", "161A23", "4B5568", "Calibri"),
+    "ocean": ("🌊 Морская", "062B3D", "0D3F57", "2ED3C6", "EEFAFB", "A9CFDB", "Calibri"),
+    "sunset": ("🌇 Закат", "2A1233", "411E4A", "FF8A65", "FFF3EC", "DCC0D0", "Georgia"),
+    "royal": ("👑 Royal", "15112B", "251E45", "E8C468", "F8F3E6", "C6BCD8", "Georgia"),
+    "neon": ("💚 Неон", "0A0B12", "171A27", "39FF8E", "ECFFF4", "A3BFB1", "Calibri"),
+    "paper": ("📜 Бумага", "F5EFE3", "FFFBF2", "A9461F", "2F261D", "6B5E4E", "Georgia"),
+    "mono": ("⬛ Моно", "111111", "222222", "F2F2F2", "FAFAFA", "B5B5B5", "Calibri"),
+    "nature": ("🌿 Природа", "F2F7EC", "FFFFFF", "4A7F28", "1F2B17", "505E44", "Georgia"),
+    "med": ("💊 Медицина", "F1FAF8", "FFFFFF", "00877A", "12332E", "466059", "Calibri"),
+    "food": ("🍳 Кулинария", "FFF7EE", "FFFFFF", "D35400", "3A2A20", "74604F", "Georgia"),
+    "history": ("🏛 История", "2E211C", "43322A", "F2C14E", "FFF1D6", "D6C3A5", "Georgia"),
+}
 
-def to_rgb(value: str) -> RGBColor:
-    return RGBColor.from_string(value.lstrip("#"))
+THEME_RULES = (
+    ("med", ("медиц", "здоров", "врач", "больн", "лекар", "клиник", "пациент", "болезн", "health", "medic", "doctor")),
+    ("food", ("еда", "кулинар", "рецепт", "приготов", "ужин", "обед", "завтрак", "блюд", "кофе", "cook", "food")),
+    ("nature", ("природ", "эколог", "лес", "растен", "животн", "климат", "forest", "animal", "nature")),
+    ("ocean", ("море", "моря", "океан", "подвод", "пляж", "путешеств", "туризм", "ocean", "travel")),
+    ("history", ("истори", "древн", "войн", "импери", "средневек", "history", "empire")),
+    ("royal", ("финанс", "деньг", "банк", "инвест", "эконом", "бизнес", "роскош", "finance", "business")),
+    ("neon", ("игр", "кибер", "программ", "робот", "нейросет", "интеллект", "технолог", "компьютер", "game", "cyber", "tech")),
+    ("sunset", ("искусств", "живопис", "театр", "кино", "музык", "мода", "art", "music", "fashion")),
+    ("dark", ("космос", "планет", "вселенн", "галакт", "спорт", "авто", "space", "sport")),
+)
 
 
-def normalize_topic(value: str) -> str:
-    words = re.sub(r"\s+", " ", (value or "").strip()).split()
-    return " ".join(TYPO_FIXES.get(w.lower().strip(".,!?;:"), w) for w in words)
+def normalize_topic(text):
+    text = re.sub(r"\s+", " ", (text or "").strip())
+    return " ".join(TYPO_FIXES.get(w.lower().strip(".,!?;:"), w) for w in text.split(" "))
 
 
-def choose_theme(topic: str) -> str:
-    low = (topic or "").lower()
-    for theme, words in THEME_WORDS.items():
-        if any(word in low for word in words):
-            return theme
-    choices = tuple(THEMES)
-    return choices[zlib.crc32(low.encode("utf-8")) % len(choices)]
+def auto_style(topic):
+    words = re.findall(r"[a-zа-яё]+", (topic or "").lower())
+    scores = {}
+    for theme, keys in THEME_RULES:
+        scores[theme] = sum(1 for w in words for k in keys
+                            if (w == k if len(k) <= 3 else w.startswith(k)))
+    best = max(scores, key=scores.get)
+    if scores[best]:
+        return best
+    pool = ("dark", "light", "ocean", "sunset", "royal", "paper")
+    return pool[zlib.crc32((topic or "").encode("utf-8")) % len(pool)]
 
 
-@dataclass
+# ======================= СЕССИИ И МЕНЮ =======================
+
 class Session:
-    topic: str = ""
-    source: str = ""
-    count: int = 10
-    lang: str = "ru"
-    style: str = "auto"
-    busy: bool = False
-    editing_slide: int | None = None
-    last_content: dict[str, Any] | None = None
-    last_images: list[dict[str, Any] | None] | None = None
-    last_cover: dict[str, Any] | None = None
-    history: list[str] = field(default_factory=list)
-
-    @property
-    def theme(self) -> str:
-        return choose_theme(self.topic) if self.style == "auto" else (self.style if self.style in THEMES else "dark")
-
-    @property
-    def theme_label(self) -> str:
-        return ("🪄 Авто → " if self.style == "auto" else "") + THEMES[self.theme]["label"]
+    def __init__(self):
+        self.topic = ""
+        self.source = ""
+        self.count = 10
+        self.lang = "ru"
+        self.style = "auto"
+        self.busy = False
+        self.layout_shift = 0
+        self.photo_round = 0
+        self.content = None
+        self.images = None
+        self.editing_slide = None
+        self.history = []
 
 
-SESSIONS: dict[int, Session] = {}
+sessions = {}
 
 
-def get_session(user_id: int) -> Session:
-    if user_id not in SESSIONS:
-        SESSIONS[user_id] = Session()
-    return SESSIONS[user_id]
+def get_session(uid):
+    if uid not in sessions:
+        sessions[uid] = Session()
+    return sessions[uid]
 
-# -----------------------------------------------------------------------------
-# Telegram interface
-# -----------------------------------------------------------------------------
-def settings_keyboard(s: Session) -> InlineKeyboardMarkup:
-    rows = [
-        [InlineKeyboardButton(("✅ " if s.count == n else "") + str(n), callback_data=f"count:{n}") for n in SLIDE_COUNTS[:3]],
-        [InlineKeyboardButton(("✅ " if s.count == n else "") + str(n), callback_data=f"count:{n}") for n in SLIDE_COUNTS[3:]],
-        [InlineKeyboardButton(("✅ " if s.lang == "ru" else "") + "🇷🇺 Русский", callback_data="lang:ru"), InlineKeyboardButton(("✅ " if s.lang == "en" else "") + "🇬🇧 English", callback_data="lang:en")],
-    ]
-    style_rows = (("auto", "dark", "light", "ocean"), ("sunset", "nature", "royal", "neon"), ("paper", "mono"))
-    names = {"auto": "🪄 Авто", **{k: v["label"] for k, v in THEMES.items()}}
-    for group in style_rows:
-        rows.append([InlineKeyboardButton(("✅ " if s.style == key else "") + names[key], callback_data=f"style:{key}") for key in group])
-    rows.append([InlineKeyboardButton("🚀 Создать презентацию", callback_data="generate")])
+
+def resolve_style(s):
+    return auto_style(s.topic) if s.style == "auto" else s.style
+
+
+def style_label(s):
+    name = THEMES[resolve_style(s)][0]
+    return "🪄 Авто → " + name if s.style == "auto" else name
+
+
+def settings_keyboard(s):
+    def btn(selected, text, data):
+        return InlineKeyboardButton(("✅ " if selected else "") + text, callback_data=data)
+
+    rows = [[btn(s.count == n, str(n), "n:%d" % n) for n in part] for part in (COUNTS[:3], COUNTS[3:])]
+    rows.append([btn(s.lang == "ru", "🇷🇺 Русский", "lang:ru"), btn(s.lang == "en", "🇬🇧 English", "lang:en")])
+    rows.append([btn(s.style == "auto", "🪄 Авто", "style:auto")])
+    keys = list(THEMES)
+    for i in range(0, len(keys), 3):
+        rows.append([btn(s.style == k, THEMES[k][0], "style:" + k) for k in keys[i:i + 3]])
+    if len(s.history) > 1:
+        rows.append([InlineKeyboardButton("🕘 " + h[:14], callback_data="hist:%d" % i)
+                     for i, h in list(enumerate(s.history))[-3:]])
+    rows.append([InlineKeyboardButton("🚀 Создать презентацию", callback_data="go")])
     return InlineKeyboardMarkup(rows)
 
 
-def settings_text(s: Session) -> str:
-    note = f"\n📄 Текст-основа: {len(s.source)} символов" if s.source else ""
-    return (f"📌 Тема: {s.topic}{note}\n\n🔢 Всего слайдов: {s.count} (включая титульный и финальный)\n"
-            f"🎨 Оформление: {s.theme_label}\n\nВыбери настройки и нажми «Создать презентацию».")
+def settings_text(s):
+    extra = "\n📄 Текст-основа: %d символов" % len(s.source) if s.source else ""
+    return ("📌 Тема: %s%s\n\n🔢 Слайдов: %d\n🎨 Оформление: %s\n\nНастройте и нажмите «Создать»."
+            % (s.topic, extra, s.count, style_label(s)))
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    s = get_session(update.effective_user.id)
-    s.topic, s.source, s.editing_slide = "", "", None
-    key_state = "✅ Ключ GigaChat найден." if GIGACHAT_AUTH_KEY else "⚠️ Не найден GIGACHAT_AUTH_KEY в Render → Environment."
-    await update.effective_message.reply_text(
-        f"Привет! Я MinePoo {VERSION} — бот для создания презентаций PowerPoint.\n\n"
-        "1. Отправь тему или большой текст.\n2. Выбери число слайдов и оформление.\n3. Нажми «Создать презентацию».\n\n"
-        "Содержание создаёт GigaChat, фотографии ищутся отдельно для каждого слайда в Wikimedia Commons.\n\n"
-        f"{key_state}\nКоманды: /help, /status, /content, /cancel"
-    )
-
-
-async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    await update.effective_message.reply_text(
-        "📚 Справка MinePoo\n\nОтправь тему или исходный текст, выбери настройки и нажми «Создать».\n\n"
-        "/start — начать заново\n/status — проверить GigaChat\n/content — содержание последней презентации\n/cancel — отменить изменение заголовка\n\n"
-        "Изображения берутся из Wikimedia Commons. Если для запроса не находится подходящая фотография, на слайде появится аккуратная заглушка."
-    )
-
-
-async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    message = await update.effective_message.reply_text("🔑 Проверяю соединение с GigaChat…")
-    if not GIGACHAT_AUTH_KEY:
-        await message.edit_text("❌ GIGACHAT_AUTH_KEY пуст. Добавь ключ в Render → Environment.")
-        return
-    try:
-        token = await get_gigachat_token(force=True)
-        models = await get_models(token)
-        text = "\n".join("• " + name for name in models[:8]) if models else "• Токен получен; список моделей не вернулся."
-        await message.edit_text("✅ Токен GigaChat получен.\n\nМодели:\n" + text)
-    except Exception as exc:
-        log.exception("GigaChat status check failed")
-        await message.edit_text("❌ GigaChat недоступен:\n" + str(exc)[:350])
-
-
-async def cmd_content(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    s = get_session(update.effective_user.id)
-    if not s.last_content:
-        await update.effective_message.reply_text("Сначала создай презентацию.")
-        return
-    lines = ["📋 " + str(s.last_content.get("title", s.topic)), ""]
-    for i, slide in enumerate(s.last_content.get("slides", []), 1):
-        lines.append(f"{i}. {slide.get('title', 'Без заголовка')}")
-        lines.extend("• " + str(b) for b in slide.get("bullets", [])[:3])
-        lines.append("")
-    result = "\n".join(lines)
-    for start in range(0, len(result), 3900):
-        await update.effective_message.reply_text(result[start:start + 3900])
-
-
-async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    get_session(update.effective_user.id).editing_slide = None
-    await update.effective_message.reply_text("Изменение заголовка отменено.")
-
-
-async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    s = get_session(update.effective_user.id)
-    text = (update.effective_message.text or "").strip()
-    if not text:
-        return
-    if s.busy:
-        await update.effective_message.reply_text("⏳ Я ещё создаю предыдущую презентацию. Дождись файла и отправь новый запрос.")
-        return
-    if s.editing_slide is not None:
-        index, s.editing_slide = s.editing_slide, None
-        slides = (s.last_content or {}).get("slides", [])
-        if 0 <= index < len(slides):
-            slides[index]["title"] = text[:120]
-            await rebuild_and_send(update.effective_chat.id, context, s, "✅ Заголовок изменён.")
-        else:
-            await update.effective_message.reply_text("Слайд не найден. Создай презентацию заново.")
-        return
-
-    if len(text) > 220:
-        s.source = text[:MAX_SOURCE_CHARS]
-        first_line = next((line.strip() for line in text.splitlines() if line.strip()), "Презентация по тексту")
-        s.topic = normalize_topic(first_line[:300])
-    else:
-        s.source = ""
-        s.topic = normalize_topic(text[:300])
-    if not s.topic:
-        await update.effective_message.reply_text("Напиши тему презентации.")
-        return
-    if s.topic not in s.history:
-        s.history.append(s.topic)
-    s.history = s.history[-6:]
-    await update.effective_message.reply_text(settings_text(s), reply_markup=settings_keyboard(s))
-
-
-async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
-    q = update.callback_query
-    await q.answer()
-    s = get_session(q.from_user.id)
-    data = q.data or ""
-    if data.startswith("count:"):
-        try:
-            value = int(data.split(":", 1)[1])
-            if value in SLIDE_COUNTS:
-                s.count = value
-        except ValueError:
-            pass
-        await refresh_settings(q, s)
-        return
-    if data.startswith("lang:"):
-        value = data.split(":", 1)[1]
-        if value in ("ru", "en"):
-            s.lang = value
-        await refresh_settings(q, s)
-        return
-    if data.startswith("style:"):
-        value = data.split(":", 1)[1]
-        if value == "auto" or value in THEMES:
-            s.style = value
-        if s.last_content:
-            await rebuild_and_send(q.message.chat_id, context, s, "🎨 Оформление обновлено.")
-        else:
-            await refresh_settings(q, s)
-        return
-    if data == "generate" or data == "regenerate":
-        if s.busy:
-            await q.message.reply_text("⏳ Презентация уже создаётся.")
-            return
-        if not s.topic:
-            await q.message.reply_text("Сначала отправь тему.")
-            return
-        await generate_presentation(q.message.chat_id, context, s)
-        return
-    if data == "random_style":
-        s.style = __import__("random").choice(list(THEMES))
-        if s.last_content:
-            await rebuild_and_send(q.message.chat_id, context, s, "🎨 Случайное оформление применено.")
-        else:
-            await refresh_settings(q, s)
-        return
-    if data.startswith("edit:"):
-        try:
-            index = int(data.split(":", 1)[1])
-            if not s.last_content or not 0 <= index < len(s.last_content.get("slides", [])):
-                raise ValueError
-            s.editing_slide = index
-            await q.message.reply_text(f"✏️ Отправь новый заголовок для слайда {index + 1} (до 120 символов), либо /cancel.")
-        except ValueError:
-            await q.message.reply_text("Неверный номер слайда.")
-
-
-async def refresh_settings(q, s: Session) -> None:
+async def refresh(q, s):
     try:
         await q.edit_message_text(settings_text(s), reply_markup=settings_keyboard(s))
     except Exception:
-        log.debug("Could not refresh settings", exc_info=True)
-
-# -----------------------------------------------------------------------------
-# GigaChat API
-# -----------------------------------------------------------------------------
-_TOKEN: dict[str, Any] = {"value": "", "expires": 0.0}
-_MODELS: dict[str, Any] = {"value": [], "updated": 0.0}
+        pass
 
 
-def normalized_auth_key() -> str:
+# ======================= GIGACHAT =======================
+
+_token = {"value": "", "expires": 0.0}
+_models = {"list": [], "time": 0.0}
+# У физлиц GigaChat работает в один поток, поэтому запросы идут по очереди
+_giga_lock = asyncio.Lock()
+
+
+class GigaError(RuntimeError):
+    pass
+
+
+def _auth_key():
     key = GIGACHAT_AUTH_KEY.strip()
     if key.lower().startswith("basic "):
         key = key[6:].strip()
     if ":" in key:
-        key = base64.b64encode(key.encode("utf-8")).decode("ascii")
+        key = base64.b64encode(key.encode()).decode()
     return key
 
 
-async def get_gigachat_token(force: bool = False) -> str:
-    now = time.time()
-    if not force and _TOKEN["value"] and now < _TOKEN["expires"]:
-        return str(_TOKEN["value"])
-    key = normalized_auth_key()
-    if not key:
-        raise RuntimeError("GIGACHAT_AUTH_KEY не задан в Render → Environment")
-    headers = {
-        "Authorization": "Basic " + key,
-        "RqUID": str(uuid.uuid4()),
-        "Content-Type": "application/x-www-form-urlencoded",
-        "Accept": "application/json",
-    }
-    timeout = aiohttp.ClientTimeout(total=25, connect=8)
-    async with aiohttp.ClientSession(timeout=timeout, headers=HTTP_HEADERS) as client:
-        async with client.post(OAUTH_URL, data={"scope": GIGACHAT_SCOPE}, headers=headers, ssl=SSL_CONTEXT) as response:
-            body = await response.text()
-            if response.status != 200:
-                raise RuntimeError(f"GigaChat OAuth HTTP {response.status}: {body[:220]}")
-            payload = json.loads(body)
-    token = payload.get("access_token")
-    if not token:
-        raise RuntimeError("GigaChat OAuth не вернул access_token")
-    try:
-        expires = float(payload.get("expires_at", 0)) / 1000.0 - 90
-    except (TypeError, ValueError):
-        expires = now + 1500
-    _TOKEN["value"] = token
-    _TOKEN["expires"] = max(now + 60, expires if expires else now + 1500)
-    return str(token)
+async def get_token(force=False):
+    if not force and _token["value"] and time.time() < _token["expires"]:
+        return _token["value"]
+    headers = {"Authorization": "Basic " + _auth_key(), "RqUID": str(uuid.uuid4()),
+               "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json"}
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=25)) as sess:
+        async with sess.post(GIGACHAT_OAUTH_URL, data={"scope": GIGACHAT_SCOPE},
+                             headers=headers, ssl=GIGACHAT_SSL) as r:
+            body = await r.text()
+            if r.status != 200:
+                raise GigaError("авторизация %d: %s" % (r.status, body[:150]))
+    data = json.loads(body)
+    if not data.get("access_token"):
+        raise GigaError("в ответе нет access_token")
+    _token["value"] = data["access_token"]
+    exp = data.get("expires_at")
+    _token["expires"] = float(exp) / 1000.0 - 60 if exp else time.time() + 1500
+    return _token["value"]
 
 
-async def get_models(token: str) -> list[str]:
-    now = time.time()
-    if _MODELS["value"] and now - _MODELS["updated"] < 3600:
-        return list(_MODELS["value"])
+async def get_models(token):
+    if _models["list"] and time.time() - _models["time"] < 3600:
+        return _models["list"]
     try:
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=18), headers=HTTP_HEADERS) as client:
-            async with client.get(API_BASE + "/models", headers={"Authorization": "Bearer " + token}, ssl=SSL_CONTEXT) as response:
-                if response.status != 200:
+        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=15)) as sess:
+            async with sess.get(GIGACHAT_API_BASE + "/models", ssl=GIGACHAT_SSL,
+                                headers={"Authorization": "Bearer " + token}) as r:
+                if r.status != 200:
                     return []
-                payload = await response.json(content_type=None)
-        values = [str(item["id"]) for item in payload.get("data", []) if item.get("id") and "embed" not in str(item["id"]).lower()]
-        _MODELS.update(value=values, updated=now)
-        return values
-    except Exception as exc:
-        log.warning("GigaChat model list unavailable: %s", exc)
+                data = await r.json(content_type=None)
+        ids = [str(m["id"]) for m in data.get("data", []) if m.get("id") and "embed" not in str(m["id"]).lower()]
+        _models["list"], _models["time"] = ids, time.time()
+        return ids
+    except Exception:
         return []
 
 
-def ordered_models(available: list[str]) -> list[str]:
-    preferred = ["GigaChat-2-Max", "GigaChat-2-Pro", "GigaChat-2", "GigaChat-Max", "GigaChat-Pro", "GigaChat-Plus", "GigaChat", "GigaChat-Lite"]
+def model_order(available):
+    """Сначала сильные модели: они пишут заметно лучше, чем базовая."""
+    wanted = [GIGACHAT_MODEL, "GigaChat-2-Max", "GigaChat-2-Pro", "GigaChat-2", "GigaChat"]
+    wanted = [m for m in dict.fromkeys(wanted) if m]
     if not available:
-        return preferred
-    return [name for name in preferred if name in available] + [name for name in available if name not in preferred]
+        return wanted
+    return [m for m in wanted if m in available] or [m for m in available if "preview" not in m.lower()]
 
 
-async def ask_gigachat(prompt: str) -> tuple[str, str]:
-    token = await get_gigachat_token()
-    models = ordered_models(await get_models(token))
-    messages = [
-        {"role": "system", "content": "Ты профессиональный автор презентаций. Верни только валидный JSON. Не выдумывай статистику, источники, цитаты и точные даты."},
-        {"role": "user", "content": prompt},
-    ]
-    last_error = "нет доступной модели"
-    timeout = aiohttp.ClientTimeout(total=150, connect=10)
-    for model in models:
-        payload = {"model": model, "messages": messages, "temperature": 0.35, "max_tokens": 8192, "stream": False}
-        try:
-            async with aiohttp.ClientSession(timeout=timeout, headers=HTTP_HEADERS) as client:
-                async with client.post(API_BASE + "/chat/completions", json=payload,
-                                       headers={"Authorization": "Bearer " + token, "Content-Type": "application/json"},
-                                       ssl=SSL_CONTEXT) as response:
-                    body = await response.text()
-                    if response.status == 401:
-                        token = await get_gigachat_token(force=True)
-                        last_error = f"{model}: 401, токен обновлён"
-                        continue
-                    if response.status != 200:
-                        last_error = f"{model}: HTTP {response.status}: {body[:180]}"
-                        continue
-                    data = json.loads(body)
-                    choices = data.get("choices") or []
-                    answer = choices[0].get("message", {}).get("content", "") if choices else ""
-                    if answer:
-                        return str(answer), model
-                    last_error = f"{model}: пустой ответ"
-        except asyncio.TimeoutError:
-            last_error = f"{model}: timeout"
-        except Exception as exc:
-            last_error = f"{model}: {str(exc)[:160]}"
-            log.warning("GigaChat request failed for %s: %s", model, exc)
-    raise RuntimeError("GigaChat не смог создать текст: " + last_error)
+async def ask_gigachat(prompt, max_tokens=4000, temperature=0.5):
+    async with _giga_lock:
+        token = await get_token()
+        last = "нет доступных моделей"
+        for model in model_order(await get_models(token)):
+            payload = {"model": model, "temperature": temperature, "max_tokens": max_tokens, "messages": [
+                {"role": "system", "content": "Ты опытный автор презентаций. Пишешь конкретно, без воды и выдуманных "
+                                              "цифр. Отвечаешь только валидным JSON."},
+                {"role": "user", "content": prompt}]}
+            for attempt in range(3):
+                try:
+                    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=150)) as sess:
+                        async with sess.post(GIGACHAT_API_BASE + "/chat/completions", json=payload, ssl=GIGACHAT_SSL,
+                                             headers={"Authorization": "Bearer " + token}) as r:
+                            status, body = r.status, await r.text()
+                    if status == 200:
+                        choices = json.loads(body).get("choices") or []
+                        choice = choices[0] if choices else {}
+                        if choice.get("finish_reason") == "blacklist":
+                            raise GigaError("GigaChat отказался отвечать на эту тему. Переформулируйте запрос.")
+                        text = (choice.get("message") or {}).get("content", "")
+                        if text:
+                            return text, model
+                        last = model + ": пустой ответ"
+                    elif status == 401:
+                        token = await get_token(force=True)
+                        last = model + ": 401"
+                    elif status == 429:
+                        last = model + ": слишком много запросов"
+                        await asyncio.sleep(3 * (attempt + 1))
+                    else:
+                        last = "%s: %d %s" % (model, status, body[:100])
+                        if status < 500:
+                            break  # модель недоступна на тарифе - пробуем следующую
+                except GigaError:
+                    raise
+                except asyncio.TimeoutError:
+                    last = model + ": таймаут"
+                    break
+                except Exception as e:
+                    last = "%s: %s" % (model, str(e)[:120])
+                    await asyncio.sleep(1)
+        raise GigaError("GigaChat не ответил: " + last)
 
 
-PROMPT = """Ты — профессиональный автор презентаций и редактор.
-Верни только один корректный JSON-объект. Никакого Markdown до или после JSON.
-ТЕМА: {topic}
-ЯЗЫК: {language}
-ЧИСЛО СОДЕРЖАТЕЛЬНЫХ СЛАЙДОВ: ровно {body_count}
-ИСХОДНЫЙ ТЕКСТ (используй как главный источник; не противоречь ему):
-{source}
-
-Формат:
-{{
- "title":"короткое название",
- "subtitle":"подзаголовок одним предложением",
- "cover_img":"2-5 ENGLISH words describing a concrete photo subject",
- "intro":"короткое вступление",
- "slides":[
-  {{"title":"конкретный заголовок","lead":"главная мысль в одном предложении","img":"2-5 ENGLISH words describing a photo for THIS slide","bullets":["пункт 1","пункт 2","пункт 3","пункт 4"],"fact":"подтверждённый интересный факт или пустая строка","speaker_notes":"2-3 предложения для докладчика"}}
- ],
- "takeaways":["вывод 1","вывод 2","вывод 3"],
- "conclusion":"заключение"
-}}
-
-Правила:
-1. slides должен содержать РОВНО {body_count} объектов, не добавляй титульный и заключительный слайды.
-2. Весь текст, кроме img и cover_img, пиши на указанном языке.
-3. Каждый слайд раскрывает отдельную часть темы, без повторов.
-4. Пункты конкретные, короткие, содержательные; не пиши общие фразы.
-5. Не выдумывай точные цифры, даты, исследования, цитаты или источники.
-6. Если дан исходный текст, опирайся на него; не добавляй неподтверждённые сведения.
-7. Для img называй фотографируемые объекты, а не абстрактные идеи.
-8. Проверь корректность JSON, двойные кавычки и отсутствие trailing comma.
-"""
-
-
-def extract_json(text: str) -> str | None:
-    text = (text or "").strip()
-    text = re.sub(r"^```(?:json)?\s*", "", text, flags=re.I)
-    text = re.sub(r"\s*```$", "", text)
+def parse_json(text):
+    """Достаёт JSON из ответа и чинит типичные ошибки модели."""
     start, end = text.find("{"), text.rfind("}")
-    return text[start:end + 1] if start >= 0 and end > start else None
+    if start < 0 or end <= start:
+        raise ValueError("в ответе нет JSON")
+    raw = text[start:end + 1]
+    variants = [raw, re.sub(r",\s*([}\]])", r"\1", raw)]
+    variants.append(re.sub(r'([}\]"])(\s*\n\s*)([{"\[])', r"\1,\2\3", variants[-1]))
+    for v in variants:
+        try:
+            return json.loads(v, strict=False)
+        except json.JSONDecodeError:
+            continue
+    raise ValueError("повреждённый JSON")
 
 
-def clean_text(value: Any, limit: int = 500) -> str:
-    if value is None:
-        return ""
-    if isinstance(value, (dict, list)):
-        value = json.dumps(value, ensure_ascii=False)
-    return re.sub(r"\s+", " ", str(value)).strip()[:limit]
+async def ask_json(prompt, check, max_tokens=4000):
+    error = None
+    for attempt in range(3):
+        text, model = await ask_gigachat(prompt, max_tokens, 0.55 - attempt * 0.2)
+        try:
+            data = parse_json(text)
+            if check(data):
+                return data, model
+            error = "в ответе не хватает данных"
+        except ValueError as e:
+            error = str(e)
+        log.warning("GigaChat, попытка %d: %s", attempt + 1, error)
+    raise GigaError("GigaChat вернул неподходящий ответ (%s). Нажмите «Повторить»." % error)
 
 
-def normalize_slide(raw: Any, index: int, topic: str, lang: str) -> dict[str, Any]:
-    raw = raw if isinstance(raw, dict) else {}
-    bullets = raw.get("bullets") if isinstance(raw.get("bullets"), list) else []
-    bullets = [clean_text(value, 250) for value in bullets]
-    bullets = [value for value in bullets if value][:4]
-    if len(bullets) < 3:
-        defaults = ([f"Определи основные понятия темы «{topic}».", "Покажи ключевые элементы и связи между ними.", "Объясни, где знания можно применить на практике."] if lang == "ru" else [f"Define the key concepts of {topic}.", "Explain the main elements and how they connect.", "Show where this knowledge can be applied."])
-        bullets += defaults[:3 - len(bullets)]
-    return {
-        "title": clean_text(raw.get("title"), 110) or f"Раздел {index + 1}",
-        "lead": clean_text(raw.get("lead"), 220),
-        "img": clean_text(raw.get("img"), 120),
-        "bullets": bullets,
-        "fact": clean_text(raw.get("fact"), 240),
-        "speaker_notes": clean_text(raw.get("speaker_notes"), 1200),
-    }
+PLAN_PROMPT = """Составь план презентации.
+Запрос пользователя: «{topic}»
+Язык всех текстов: {lang}.
+{source}
+Нужно РОВНО {n} содержательных слайдов с логикой: введение в тему -> главное по существу -> примеры и применение -> итог.
+Заголовки не повторяются и не похожи друг на друга.
+
+Поля "image" - запрос для поиска фотографии НА АНГЛИЙСКОМ, 2-3 слова: конкретный видимый объект или место
+(хорошо: "roman colosseum", "chef cooking pasta"; плохо: "success", "main idea").
+
+Ответ строго в JSON:
+{{"title": "название презентации до 7 слов",
+"subtitle": "поясняющая фраза до 12 слов",
+"image": "english photo query for the whole topic",
+"slides": [{{"title": "заголовок до 6 слов", "focus": "о чём этот слайд, одно предложение", "image": "english photo query", "image_alt": "another simpler english query"}}],
+"takeaways": ["три главных вывода, каждый до 10 слов"],
+"conclusion": "заключительная мысль, 1-2 предложения"}}"""
+
+SLIDES_PROMPT = """Напиши тексты для слайдов презентации «{title}» (запрос: «{topic}»).
+Язык: {lang}.
+{source}
+Все слайды презентации (чтобы не повторяться): {all_titles}
+
+Напиши ТОЛЬКО эти слайды, по порядку:
+{tasks}
+
+Требования:
+- bullets: ровно 4 пункта, каждый 8-16 слов, законченная мысль с конкретикой: факт, пример, причина или совет.
+- Запрещены пустые фразы вроде «играет важную роль», «имеет большое значение», «стоит отметить».
+- Не выдумывай цифры, даты и цитаты. Если не уверен в числе - пиши без него.
+- lead: одно предложение до 18 слов.
+- fact: один интересный проверяемый факт или практический совет до 18 слов.
+- notes: 3-4 предложения, что сказать докладчику.
+
+Ответ строго в JSON:
+{{"slides": [{{"lead": "...", "bullets": ["...", "...", "...", "..."], "fact": "...", "notes": "..."}}]}}"""
 
 
-def fallback_content(s: Session) -> dict[str, Any]:
-    titles_ru = ["Контекст темы", "Основные элементы", "Как это работает", "Практическое применение", "Преимущества", "Ограничения", "Примеры", "Сравнение подходов", "Факторы развития", "Перспективы", "Ключевые выводы", "Что запомнить", "Итоговый взгляд"]
-    titles_en = ["Topic context", "Core elements", "How it works", "Practical use", "Advantages", "Limitations", "Examples", "Comparing approaches", "Development factors", "Future outlook", "Key findings", "What to remember", "Final view"]
-    titles = titles_ru if s.lang == "ru" else titles_en
+def clean(value):
+    text = re.sub(r"\*\*|__|`|́|̀", "", str(value or ""))
+    return re.sub(r"\s+", " ", text).strip(" -•▸·—–")
+
+
+def clamp(value, limit):
+    """Укорачивает слишком длинный текст по границе предложения или слова."""
+    text = clean(value)
+    if len(text) <= limit:
+        return text
+    cut = text[:limit]
+    dot = max(cut.rfind(". "), cut.rfind("! "), cut.rfind("? "))
+    if dot > limit * 0.5:
+        return cut[:dot + 1]
+    return cut[:cut.rfind(" ")].rstrip(",.;:—- ") + "…"
+
+
+def content_slide_count(total):
+    """total = титульный + (план) + содержательные + финальный."""
+    return total - 3 if total >= 7 else total - 2
+
+
+async def generate_content(s, progress):
+    lang = "русский" if s.lang == "ru" else "английский"
+    source = ("Опирайся строго на этот материал пользователя:\n\"\"\"\n%s\n\"\"\"" % s.source) if s.source else ""
+    n = content_slide_count(s.count)
+
+    def plan_ok(d):
+        sl = d.get("slides")
+        return isinstance(sl, list) and len(sl) >= n and all(isinstance(x, dict) and x.get("title") for x in sl[:n])
+
+    plan, model = await ask_json(PLAN_PROMPT.format(topic=s.topic, lang=lang, source=source, n=n), plan_ok)
+    outline = plan["slides"][:n]
+    titles = "; ".join(clean(x["title"]) for x in outline)
     slides = []
-    for i in range(s.count - 2):
-        title = titles[i % len(titles)]
-        if s.lang == "ru":
-            bullets = [f"Определи, что означает понятие «{s.topic}» и в каком контексте оно используется.", "Выдели главные составляющие темы и объясни роль каждой.", "Покажи условия, влияющие на применение и результат.", "Отдели подтверждённые факты от предположений."]
-            lead = f"Системный взгляд помогает разобраться в теме «{s.topic}»."
-        else:
-            bullets = [f"Define what {s.topic} means and in what context it is used.", "Identify the main components and explain their roles.", "Show the conditions that influence its application and outcomes.", "Separate confirmed facts from assumptions."]
-            lead = f"A structured view helps explain {s.topic}."
-        slides.append({"title": title, "lead": lead, "img": "", "bullets": bullets, "fact": "", "speaker_notes": lead})
+    # Пишем по 3 слайда за запрос: ответ не обрезается и тексты получаются подробнее
+    for start in range(0, n, 3):
+        part = outline[start:start + 3]
+        await progress("✍️ GigaChat пишет слайды %d–%d из %d…" % (start + 1, start + len(part), n))
+        tasks = "\n".join("%d. %s - %s" % (i + 1, clean(x["title"]), clean(x.get("focus"))) for i, x in enumerate(part))
+
+        def part_ok(d, size=len(part)):
+            sl = d.get("slides")
+            return (isinstance(sl, list) and len(sl) >= size and
+                    all(isinstance(x, dict) and isinstance(x.get("bullets"), list)
+                        and sum(1 for b in x["bullets"] if clean(b)) >= 2 for x in sl[:size]))
+
+        data, model = await ask_json(SLIDES_PROMPT.format(
+            title=clean(plan.get("title")) or s.topic, topic=s.topic, lang=lang, source=source,
+            all_titles=titles, tasks=tasks), part_ok)
+        for meta, body in zip(part, data["slides"]):
+            slides.append({
+                "title": clamp(meta["title"], 60),
+                "lead": clamp(body.get("lead"), 140),
+                "bullets": [clamp(b, 135) for b in body["bullets"] if clean(b)][:4],
+                "fact": clamp(body.get("fact"), 140),
+                "notes": clean(body.get("notes")),
+                "image": clean(meta.get("image")),
+                "image_alt": clean(meta.get("image_alt")),
+            })
+    takeaways = plan.get("takeaways") if isinstance(plan.get("takeaways"), list) else []
     return {
-        "title": s.topic,
-        "subtitle": "Структурированный обзор ключевых аспектов" if s.lang == "ru" else "A structured overview of the key aspects",
-        "cover_img": "", "intro": "Последовательный обзор выбранной темы." if s.lang == "ru" else "A step-by-step overview of the selected topic.",
+        "title": clamp(plan.get("title") or s.topic, 70),
+        "subtitle": clamp(plan.get("subtitle"), 110),
+        "image": clean(plan.get("image")),
         "slides": slides,
-        "takeaways": (["Понимай контекст", "Проверяй факты", "Учитывай ограничения"] if s.lang == "ru" else ["Understand context", "Verify facts", "Consider limitations"]),
-        "conclusion": "Для надёжных выводов сопоставляй несколько источников." if s.lang == "ru" else "Compare several sources before drawing conclusions.",
+        "takeaways": [clamp(t, 90) for t in takeaways if clean(t)][:3],
+        "conclusion": clamp(plan.get("conclusion"), 220),
+        "lang": s.lang,
+        "topic": s.topic,
+        "agenda": s.count >= 7,
+        "model": model,
     }
 
 
-async def generate_content(s: Session) -> tuple[dict[str, Any], str]:
-    prompt = PROMPT.format(
-        topic=s.topic,
-        language="Russian" if s.lang == "ru" else "English",
-        body_count=s.count - 2,
-        source=s.source or "(нет отдельного исходного текста)",
-    )
-    last_error: Exception | None = None
+# ======================= ПОИСК ФОТО =======================
+
+BAD_WORDS = re.compile(r"\b(logo|icon|map|diagram|chart|graph|flag|coat of arms|poster|screenshot|scheme|"
+                       r"schema|stamp|certificate|document|page|nude|naked)\b", re.I)
+
+
+async def get_json(sess, url, params, headers=None):
     for attempt in range(2):
         try:
-            attempt_prompt = prompt if attempt == 0 else prompt + f"\nПОВТОР: верни ровно {s.count - 2} содержательных слайдов и валидный JSON."
-            raw, model = await ask_gigachat(attempt_prompt)
-            encoded = extract_json(raw)
-            if not encoded:
-                raise ValueError("В ответе нет JSON")
-            data = json.loads(encoded)
-            raw_slides = data.get("slides") if isinstance(data, dict) else None
-            if not isinstance(raw_slides, list) or len(raw_slides) < s.count - 2:
-                raise ValueError("GigaChat вернул недостаточно слайдов")
-            data["slides"] = [normalize_slide(raw_slides[i], i, s.topic, s.lang) for i in range(s.count - 2)]
-            data["title"] = clean_text(data.get("title"), 140) or s.topic
-            data["subtitle"] = clean_text(data.get("subtitle"), 220)
-            data["cover_img"] = clean_text(data.get("cover_img") or data.get("img"), 120)
-            data["intro"] = clean_text(data.get("intro"), 500)
-            data["conclusion"] = clean_text(data.get("conclusion"), 500)
-            takes = data.get("takeaways") if isinstance(data.get("takeaways"), list) else []
-            takes = [clean_text(x, 130) for x in takes if clean_text(x, 130)][:3]
-            defaults = ["Проверяй факты", "Учитывай контекст", "Делай обоснованные выводы"] if s.lang == "ru" else ["Verify facts", "Consider context", "Draw supported conclusions"]
-            data["takeaways"] = takes + defaults[len(takes):]
-            data["_model"] = model
-            return data, model
-        except Exception as exc:
-            last_error = exc
-            log.warning("GigaChat generation attempt %s failed: %s", attempt + 1, exc)
-    raise RuntimeError(str(last_error or "GigaChat generation failed"))
-
-# -----------------------------------------------------------------------------
-# Wikimedia Commons image search and download
-# -----------------------------------------------------------------------------
-STOP_WORDS = {"the", "and", "for", "with", "from", "this", "that", "photo", "image", "picture", "background", "about", "into", "как", "для", "или", "это", "при"}
+            async with sess.get(url, params=params, headers=headers) as r:
+                if r.status == 200:
+                    return await r.json(content_type=None)
+                log.info("поиск фото: %s ответил %d", url.split("/")[2], r.status)
+                if r.status != 429 or attempt:
+                    return {}
+            await asyncio.sleep(2)
+        except Exception as e:
+            log.info("поиск фото: %s: %s", url.split("/")[2], type(e).__name__)
+            return {}
+    return {}
 
 
-def words(text: str) -> list[str]:
-    return [w for w in re.findall(r"[a-zа-яё0-9]{3,}", (text or "").lower()) if w not in STOP_WORDS][:12]
+def candidate(url, title, credit, width=0, height=0):
+    if not url or BAD_WORDS.search(title.replace("_", " ")):
+        return None
+    if width and height and (width < 700 or height < 450 or not 0.65 <= width / height <= 2.6):
+        return None
+    return {"url": url, "credit": credit}
 
 
-def strip_html(value: Any) -> str:
-    if isinstance(value, dict):
-        value = value.get("value", "")
-    value = html.unescape(str(value or ""))
-    return re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", value)).strip()
-
-
-async def search_commons(client: aiohttp.ClientSession, query: str) -> list[dict[str, Any]]:
-    qwords = words(query)
-    if not qwords:
+async def search_pexels(sess, query):
+    if not PEXELS_API_KEY:
         return []
-    params = {
-        "action": "query", "format": "json", "generator": "search",
-        "gsrnamespace": "6", "gsrsearch": " ".join(qwords[:6]), "gsrlimit": "15",
-        "prop": "imageinfo", "iiprop": "url|mime|size|extmetadata", "iiurlwidth": "1200",
-    }
-    try:
-        async with client.get(COMMONS_API, params=params) as response:
-            if response.status != 200:
-                return []
-            payload = await response.json(content_type=None)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
-        log.debug("Commons search failed: %s", exc)
-        return []
-    result = []
-    for page in ((payload.get("query") or {}).get("pages") or {}).values():
-        title = str(page.get("title", ""))
-        low = title.lower()
-        if any(term in low for term in ("logo", "icon", "flag", "diagram", "chart", "screenshot", "commons-logo", "symbol")):
-            continue
+    data = await get_json(sess, PEXELS_API, {"query": query, "per_page": "15", "orientation": "landscape"},
+                          {"Authorization": PEXELS_API_KEY})
+    out = []
+    for p in data.get("photos") or []:
+        src = p.get("src") or {}
+        out.append(candidate(src.get("large2x") or src.get("large"), "",
+                             "%s / Pexels, %s" % (p.get("photographer", ""), p.get("url", ""))))
+    return [c for c in out if c]
+
+
+async def search_commons(sess, query):
+    data = await get_json(sess, COMMONS_API, {
+        "action": "query", "format": "json", "generator": "search", "gsrnamespace": "6",
+        "gsrsearch": "filetype:bitmap " + query, "gsrlimit": "20",
+        "prop": "imageinfo", "iiprop": "url|mime|size|extmetadata", "iiurlwidth": "1280"})
+    pages = ((data.get("query") or {}).get("pages") or {}).values()
+    out = []
+    for page in sorted(pages, key=lambda p: p.get("index", 99)):
         info = (page.get("imageinfo") or [{}])[0]
-        if info.get("mime") not in {"image/jpeg", "image/png", "image/webp"}:
+        if info.get("mime") != "image/jpeg":
             continue
-        width, height = int(info.get("width") or 0), int(info.get("height") or 0)
-        if width < 450 or height < 300 or width * height < 180000:
-            continue
-        url = info.get("thumburl") or info.get("url")
-        if not url or not str(url).startswith("https://"):
-            continue
-        title_words = words(title.replace("File:", "").replace("_", " "))
-        score = sum(10 for w in qwords if w in title_words)
-        score += sum(3 for w in qwords if len(w) > 5 and any(t.startswith(w) or w.startswith(t) for t in title_words))
-        metadata = info.get("extmetadata") or {}
-        page_url = info.get("descriptionurl") or ("https://commons.wikimedia.org/wiki/" + quote(title.replace(" ", "_")))
-        result.append({
-            "title": title, "url": str(url), "page_url": str(page_url),
-            "credit": (strip_html(metadata.get("Artist")) or strip_html(metadata.get("Credit")) or "Автор не указан")[:150],
-            "license": (strip_html(metadata.get("LicenseShortName")) or "См. страницу файла")[:80],
-            "license_url": strip_html(metadata.get("LicenseUrl"))[:250],
-            "score": score,
-        })
-    result.sort(key=lambda x: x["score"], reverse=True)
-    return result
+        meta = info.get("extmetadata") or {}
+        author = re.sub(r"<[^>]+>", "", str((meta.get("Artist") or {}).get("value", ""))).strip()[:80]
+        lic = (meta.get("LicenseShortName") or {}).get("value", "")
+        out.append(candidate(info.get("thumburl") or info.get("url"), page.get("title", ""),
+                             "%s, %s, %s" % (author or "Wikimedia Commons", lic, info.get("descriptionurl", "")),
+                             info.get("width", 0), info.get("height", 0)))
+    return [c for c in out if c]
 
 
-def process_image(raw: bytes) -> bytes | None:
+async def search_openverse(sess, query):
+    data = await get_json(sess, OPENVERSE_API, {"q": query, "page_size": "20", "mature": "false"})
+    out = []
+    for x in data.get("results") or []:
+        credit = "%s, CC %s, %s" % (x.get("creator") or "Openverse", str(x.get("license", "")).upper(),
+                                    x.get("foreign_landing_url", ""))
+        out.append(candidate(x.get("url"), str(x.get("title", "")), credit,
+                             x.get("width") or 0, x.get("height") or 0))
+    return [c for c in out if c]
+
+
+async def search_wikipedia(sess, query):
+    """Главные картинки статей - последний запасной источник."""
+    lang = "ru" if re.search(r"[а-яё]", query, re.I) else "en"
+    data = await get_json(sess, WIKI_API.format(lang=lang), {
+        "action": "query", "format": "json", "generator": "search", "gsrsearch": query, "gsrlimit": "6",
+        "prop": "pageimages", "piprop": "thumbnail|name", "pithumbsize": "1280"})
+    pages = ((data.get("query") or {}).get("pages") or {}).values()
+    out = []
+    for page in sorted(pages, key=lambda p: p.get("index", 99)):
+        url = (page.get("thumbnail") or {}).get("source", "")
+        if ".svg" in url.lower():
+            continue
+        out.append(candidate(url, page.get("pageimage", ""), "Wikipedia: " + page.get("title", "")))
+    return [c for c in out if c]
+
+
+def normalize_photo(raw):
+    img = Image.open(io.BytesIO(raw))
+    if img.width * img.height > 30_000_000:
+        return None
+    img = ImageOps.exif_transpose(img).convert("RGB")
+    if img.width < 500 or img.height < 320:
+        return None
+    img.thumbnail((1600, 1600), Image.LANCZOS)
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=86)
+    return out.getvalue()
+
+
+def fingerprint(data):
+    small = Image.open(io.BytesIO(data)).convert("L").resize((8, 8))
+    pixels = small.tobytes()
+    mean = sum(pixels) / 64
+    return "".join("1" if p > mean else "0" for p in pixels)
+
+
+async def download(sess, url):
     try:
-        with Image.open(io.BytesIO(raw)) as source:
-            image = ImageOps.exif_transpose(source).convert("RGB")
-            image.thumbnail((1400, 1100), Image.Resampling.LANCZOS)
-            output = io.BytesIO()
-            image.save(output, "JPEG", quality=84, optimize=True)
-            return output.getvalue()
-    except (UnidentifiedImageError, OSError, ValueError):
+        async with sess.get(url) as r:
+            if r.status != 200 or int(r.headers.get("content-length") or 0) > 15_000_000:
+                return None
+            raw = await r.read()
+        return await asyncio.to_thread(normalize_photo, raw)
+    except Exception as e:
+        log.info("фото не скачалось: %s", type(e).__name__)
         return None
 
 
-async def download_image(client: aiohttp.ClientSession, candidate: dict[str, Any]) -> dict[str, Any] | None:
-    try:
-        async with client.get(candidate["url"], allow_redirects=True) as response:
-            if response.status != 200:
-                return None
-            ctype = response.headers.get("Content-Type", "").lower()
-            if "image" not in ctype and "octet-stream" not in ctype:
-                return None
-            raw = await response.content.read(MAX_IMAGE_BYTES + 1)
-            if not raw or len(raw) > MAX_IMAGE_BYTES:
-                return None
-        data = process_image(raw)
-        if not data:
-            return None
-        result = dict(candidate)
-        result["data"] = data
-        return result
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError):
+class PhotoFinder:
+    """Подбирает разные фото: сначала по теме слайда, затем всё более общими запросами."""
+
+    def __init__(self, sess, skip=0):
+        self.sess = sess
+        self.skip = skip  # для кнопки «Другие фото»
+        self.cache = {}
+        self.used_urls = set()
+        self.used_prints = set()
+        self.limit = asyncio.Semaphore(3)
+
+    async def search(self, source, query):
+        key = (source.__name__, query.lower())
+        if key not in self.cache:
+            async with self.limit:
+                self.cache[key] = await source(self.sess, query)
+        return self.cache[key]
+
+    async def find(self, queries, deadline):
+        queries = [q for q in dict.fromkeys(clean(q) for q in queries) if q]
+        # короткий вариант запроса помогает, когда полный ничего не нашёл
+        queries += [" ".join(q.split()[-2:]) for q in queries if len(q.split()) > 2]
+        for query in queries:
+            for source in (search_pexels, search_commons, search_openverse, search_wikipedia):
+                if time.monotonic() > deadline:
+                    return None
+                found = await self.search(source, query)
+                if self.skip and found:
+                    shift = self.skip * 3 % len(found)
+                    found = found[shift:] + found[:shift]
+                tries = 0
+                for c in found:
+                    if c["url"] in self.used_urls:
+                        continue
+                    self.used_urls.add(c["url"])
+                    async with self.limit:
+                        data = await download(self.sess, c["url"])
+                    tries += 1
+                    if data:
+                        mark = fingerprint(data)
+                        if mark not in self.used_prints:
+                            self.used_prints.add(mark)
+                            return {"data": data, "credit": c["credit"]}
+                    if tries >= 4 or time.monotonic() > deadline:
+                        break
         return None
 
 
-async def find_photo(client: aiohttp.ClientSession, query: str, topic: str, used: set[str]) -> dict[str, Any] | None:
-    search_queries = []
-    for value in (query, f"{query} {topic}", topic):
-        value = re.sub(r"\s+", " ", (value or "")).strip()
-        if value and value not in search_queries:
-            search_queries.append(value)
-    batches = await asyncio.gather(*(search_commons(client, q) for q in search_queries), return_exceptions=True)
-    candidates: list[dict[str, Any]] = []
-    seen_urls: set[str] = set()
-    for batch in batches:
-        if isinstance(batch, list):
-            for item in batch:
-                if item["url"] not in seen_urls:
-                    seen_urls.add(item["url"])
-                    candidates.append(item)
-    candidates.sort(key=lambda item: item["score"], reverse=True)
-    # Download candidates in small batches. A duplicate image is not used twice
-    # unless there is no other available result.
-    for start in range(0, min(len(candidates), 12), 3):
-        downloaded = await asyncio.gather(*(download_image(client, x) for x in candidates[start:start + 3]), return_exceptions=True)
-        for item in downloaded:
-            if isinstance(item, dict):
-                digest = hashlib.sha1(item["data"]).hexdigest()
-                if digest not in used:
-                    used.add(digest)
-                    return item
-    return None
+async def collect_images(content, topic, skip=0):
+    """Порядок: обложка, затем по одному фото на каждый содержательный слайд, план и финал."""
+    general = content.get("image") or topic
+    jobs = [[general, topic]]
+    jobs += [[sl["image"], sl["image_alt"], sl["title"], general] for sl in content["slides"]]
+    jobs += [[general, topic], [general, topic]]  # план и финальный слайд
+    deadline = time.monotonic() + 100
+    timeout = aiohttp.ClientTimeout(total=15, connect=6)
+    async with aiohttp.ClientSession(timeout=timeout, headers=HTTP_HEADERS) as sess:
+        finder = PhotoFinder(sess, skip)
+        results = await asyncio.gather(*[finder.find(q, deadline) for q in jobs], return_exceptions=True)
+    return [r if isinstance(r, dict) else None for r in results]
 
 
-async def fetch_all_photos(content: dict[str, Any], s: Session) -> tuple[dict[str, Any] | None, list[dict[str, Any] | None]]:
-    timeout = aiohttp.ClientTimeout(total=28, connect=8, sock_read=12)
-    connector = aiohttp.TCPConnector(limit=12, ttl_dns_cache=300)
-    used: set[str] = set()
-    slides = content.get("slides", [])
-    async with aiohttp.ClientSession(timeout=timeout, connector=connector, headers=HTTP_HEADERS) as client:
-        semaphore = asyncio.Semaphore(4)
-        async def one(query: str) -> dict[str, Any] | None:
-            async with semaphore:
-                return await find_photo(client, query, s.topic, used)
-        cover_task = one(content.get("cover_img") or s.topic)
-        slide_tasks = [one(slide.get("img") or slide.get("title") or s.topic) for slide in slides]
-        results = await asyncio.gather(cover_task, *slide_tasks, return_exceptions=True)
-    cover = results[0] if results and isinstance(results[0], dict) else None
-    images = [x if isinstance(x, dict) else None for x in results[1:]]
-    # If an individual slide query returns nothing, use the cover photo as a
-    # last resort so the slide still has a visual instead of a broken image.
-    for i, image in enumerate(images):
-        if image is None and cover is not None:
-            images[i] = cover
-    return cover, images
+# ======================= КАРТИНКИ ДЛЯ СЛАЙДОВ =======================
 
-# -----------------------------------------------------------------------------
-# PowerPoint design helpers
-# -----------------------------------------------------------------------------
-SLIDE_W, SLIDE_H = 13.333, 7.5
+def rgb(hex_color):
+    return tuple(int(hex_color[i:i + 2], 16) for i in (0, 2, 4))
 
 
-def set_background(slide, color: RGBColor) -> None:
-    slide.background.fill.solid()
-    slide.background.fill.fore_color.rgb = color
+def placeholder(theme, seed):
+    """Запасной фон, если интернет-поиск не дал ничего: слайд всё равно не будет пустым."""
+    _, bg, panel, accent = THEMES[theme][:4]
+    rnd = random.Random(seed)
+    img = Image.new("RGB", (800, 600), rgb(panel))
+    draw = ImageDraw.Draw(img)
+    for _ in range(7):
+        x, y, r = rnd.randint(0, 800), rnd.randint(0, 600), rnd.randint(90, 260)
+        t = rnd.uniform(0.25, 0.75)
+        color = tuple(int(a * t + b * (1 - t)) for a, b in zip(rgb(accent), rgb(bg)))
+        draw.ellipse((x - r, y - r, x + r, y + r), fill=color)
+    img = img.filter(ImageFilter.GaussianBlur(45))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=85)
+    return out.getvalue()
 
 
-def add_shape(slide, x: float, y: float, w: float, h: float, color: RGBColor, rounded: bool = False):
-    kind = MSO_SHAPE.ROUNDED_RECTANGLE if rounded else MSO_SHAPE.RECTANGLE
-    shape = slide.shapes.add_shape(kind, Inches(x), Inches(y), Inches(w), Inches(h))
-    shape.fill.solid()
-    shape.fill.fore_color.rgb = color
-    shape.line.fill.background()
-    return shape
+def alpha_ramp(points, length):
+    """Градиент прозрачности по точкам [(позиция 0..1, непрозрачность 0..1), ...]."""
+    values = []
+    for i in range(length):
+        t = i / max(length - 1, 1)
+        for (p0, a0), (p1, a1) in zip(points, points[1:]):
+            if p0 <= t <= p1:
+                values.append(int(255 * (a0 + (a1 - a0) * (t - p0) / max(p1 - p0, 1e-6))))
+                break
+        else:
+            values.append(int(255 * points[-1][1]))
+    return bytes(values)
 
 
-def add_text(slide, x: float, y: float, w: float, h: float, text: str, size: float,
-             color: RGBColor, *, font: str = "Aptos", bold: bool = False,
-             italic: bool = False, align=PP_ALIGN.LEFT, valign=MSO_ANCHOR.TOP):
-    box = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
-    frame = box.text_frame
-    frame.clear()
-    frame.word_wrap = True
-    frame.margin_left = Inches(0.04)
-    frame.margin_right = Inches(0.04)
-    frame.margin_top = Inches(0.02)
-    frame.margin_bottom = Inches(0.02)
-    frame.vertical_anchor = valign
-    paragraph = frame.paragraphs[0]
-    paragraph.text = text or ""
-    paragraph.alignment = align
-    paragraph.space_after = Pt(0)
-    for run in paragraph.runs:
-        run.font.name = font
-        run.font.size = Pt(size)
-        run.font.bold = bold
-        run.font.italic = italic
-        run.font.color.rgb = color
-    return box
+def crop_photo(data, width_in, height_in, shade=None, color=None, vertical=False):
+    """Обрезает фото точно под рамку и при необходимости накладывает затемнение цветом фона."""
+    px = min(1600, int(width_in * 130))
+    size = (px, max(1, int(px * height_in / width_in)))
+    img = ImageOps.fit(Image.open(io.BytesIO(data)).convert("RGB"), size, Image.LANCZOS, centering=(0.5, 0.4))
+    if shade:
+        length = size[1] if vertical else size[0]
+        ramp = Image.frombytes("L", (1, length) if vertical else (length, 1), alpha_ramp(shade, length))
+        img.paste(Image.new("RGB", size, rgb(color)), (0, 0), ramp.resize(size))
+    out = io.BytesIO()
+    img.save(out, "JPEG", quality=82, optimize=True)
+    out.seek(0)
+    return out
 
 
-def crop_image(data: bytes, ratio: float) -> bytes:
-    try:
-        with Image.open(io.BytesIO(data)) as source:
-            image = ImageOps.exif_transpose(source).convert("RGB")
-            w, h = image.size
-            current = w / max(h, 1)
-            if current > ratio:
-                new_w = int(h * ratio)
-                left = (w - new_w) // 2
-                image = image.crop((left, 0, left + new_w, h))
-            elif current < ratio:
-                new_h = int(w / ratio)
-                top = (h - new_h) // 2
-                image = image.crop((0, top, w, top + new_h))
-            out = io.BytesIO()
-            image.save(out, "JPEG", quality=84, optimize=True)
-            return out.getvalue()
-    except Exception:
-        return data
+# ======================= ВЁРСТКА PPTX =======================
+
+def line_count(text, width_in, size, bold=False):
+    per_line = max(4, int(width_in * 72 / (size * (0.58 if bold else 0.53))))
+    lines, used = 1, 0
+    for word in str(text).split():
+        need = len(word) + (1 if used else 0)
+        if used + need <= per_line:
+            used += need
+        else:
+            lines += 1 + (len(word) - 1) // per_line
+            used = len(word) % per_line or per_line
+    return lines
 
 
-def photo_credit(photo: dict[str, Any] | None) -> str:
-    if not photo:
-        return "Фото не найдено"
-    return f"Фото: {photo.get('credit', 'автор не указан')} · {photo.get('license', 'Commons')}"
+def fit_size(texts, width, height, biggest, smallest, bold=False, gap=0.0, spacing=1.2):
+    """Самый крупный кегль, при котором весь текст помещается в рамку."""
+    longest = max((len(w) for t in texts for w in str(t).split()), default=1)
+    for size in range(biggest, smallest - 1, -1):
+        total = sum(line_count(t, width, size, bold) * size * spacing / 72 for t in texts)
+        total += gap * max(len(texts) - 1, 0)
+        if total <= height and longest * size * 0.6 / 72 <= width:
+            return size
+    return smallest
 
 
-def photo_notes(photo: dict[str, Any] | None) -> str:
-    if not photo:
-        return "Подходящее фото не найдено."
-    return (f"Автор: {photo.get('credit', 'не указан')}\nЛицензия: {photo.get('license', 'не указана')}\n"
-            f"Страница файла: {photo.get('page_url', '')}\nЛицензия URL: {photo.get('license_url', '')}")
+class Deck:
+    def __init__(self, theme):
+        _, self.bg, self.panel, self.accent, self.text, self.muted, self.head = THEMES[theme]
+        self.theme = theme
+        self.prs = Presentation()
+        self.prs.slide_width, self.prs.slide_height = Inches(13.333), Inches(7.5)
+
+    def color(self, value):
+        return RGBColor.from_string(value)
+
+    def new_slide(self):
+        slide = self.prs.slides.add_slide(self.prs.slide_layouts[6])
+        slide.background.fill.solid()
+        slide.background.fill.fore_color.rgb = self.color(self.bg)
+        return slide
+
+    def box(self, slide, x, y, w, h, fill, shape=MSO_SHAPE.RECTANGLE):
+        sp = slide.shapes.add_shape(shape, Inches(x), Inches(y), Inches(w), Inches(h))
+        if shape == MSO_SHAPE.ROUNDED_RECTANGLE:
+            sp.adjustments[0] = min(0.5, 0.12 / min(w, h))
+        sp.fill.solid()
+        sp.fill.fore_color.rgb = self.color(fill)
+        sp.line.fill.background()
+        sp.shadow.inherit = False
+        return sp
+
+    def write(self, slide, x, y, w, h, items, size, color=None, bold=False, font="Calibri",
+              align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.TOP, bullet=None, gap=0, spacing=1.0):
+        tb = slide.shapes.add_textbox(Inches(x), Inches(y), Inches(w), Inches(h))
+        tf = tb.text_frame
+        tf.word_wrap = True
+        tf.auto_size = None
+        tf.vertical_anchor = anchor
+        tf.margin_left = tf.margin_right = tf.margin_top = tf.margin_bottom = 0
+        for i, item in enumerate(items):
+            p = tf.paragraphs[0] if i == 0 else tf.add_paragraph()
+            p.alignment, p.line_spacing, p.space_after = align, spacing, Pt(gap)
+            runs = ([(bullet, self.accent, True)] if bullet else []) + [(item, color or self.text, bold)]
+            for text, col, b in runs:
+                run = p.add_run()
+                run.text = text
+                f = run.font
+                f.size, f.bold, f.name, f.color.rgb = Pt(size), b, font, self.color(col)
+        return tb
+
+    def heading(self, slide, x, y, w, h, text, biggest=38, smallest=22, color=None,
+                align=PP_ALIGN.LEFT, anchor=MSO_ANCHOR.BOTTOM):
+        size = fit_size([text], w, h, biggest, smallest, bold=True, spacing=1.15)
+        self.write(slide, x, y, w, h, [text], size, color, True, self.head, align, anchor)
+
+    def photo(self, slide, image, x, y, w, h, **shade):
+        slide.shapes.add_picture(crop_photo(image["data"], w, h, **shade),
+                                 Inches(x), Inches(y), Inches(w), Inches(h))
+
+    def paragraph(self, slide, x, y, w, h, text, biggest, smallest, **kw):
+        if text:
+            size = fit_size([text], w, h, biggest, smallest, kw.get("bold", False))
+            self.write(slide, x, y, w, h, [text], size, **kw)
+
+    def bullets(self, slide, x, y, w, h, items, biggest=20, smallest=13):
+        size = fit_size(["▪  " + t for t in items], w, h, biggest, smallest, gap=0.14)
+        self.write(slide, x, y, w, h, items, size, bullet="▪  ", gap=10)
+
+    def fact(self, slide, x, y, w, h, text):
+        if not text:
+            return
+        self.box(slide, x, y, w, h, self.panel, MSO_SHAPE.ROUNDED_RECTANGLE)
+        self.box(slide, x, y + 0.12, 0.07, h - 0.24, self.accent)
+        self.paragraph(slide, x + 0.3, y + 0.07, w - 0.45, h - 0.14, text, 15, 11, anchor=MSO_ANCHOR.MIDDLE)
+
+    def number(self, slide, n, x=12.35):
+        self.write(slide, x, 7.19, 0.6, 0.22, [str(n)], 11, self.muted, align=PP_ALIGN.RIGHT)
+
+    def notes(self, slide, text, image):
+        parts = [text] if text else []
+        if image.get("credit"):
+            parts.append("Фото: " + image["credit"])
+        slide.notes_slide.notes_text_frame.text = "\n\n".join(parts)
+
+    # ---- макеты ----
+    def cover(self, content, image):
+        s = self.new_slide()
+        self.photo(s, image, 0, 0, 13.333, 7.5, color=self.bg,
+                   shade=[(0, 0.93), (0.48, 0.91), (0.66, 0.72), (1, 0.12)])
+        self.heading(s, 0.85, 1.0, 7.3, 3.1, content["title"], 54, 30)
+        self.box(s, 0.85, 4.35, 1.6, 0.09, self.accent)
+        self.paragraph(s, 0.85, 4.7, 7.0, 1.3, content["subtitle"], 23, 15, color=self.muted)
+        self.write(s, 0.85, 6.75, 4, 0.3, [datetime.now().strftime("%d.%m.%Y")], 12, self.muted)
+        self.notes(s, "", image)
+
+    def agenda(self, content, image, num):
+        s = self.new_slide()
+        self.photo(s, image, 0, 0, 4.6, 7.5)
+        title = "План" if content["lang"] == "ru" else "Agenda"
+        self.heading(s, 5.3, 0.35, 7.3, 0.85, title, 38)
+        self.box(s, 5.3, 1.36, 1.2, 0.08, self.accent)
+        titles = [sl["title"] for sl in content["slides"]]
+        step = min(0.8, 5.4 / len(titles))
+        size = min(fit_size([t], 6.5, step - 0.04, 20, 11) for t in titles)
+        for i, t in enumerate(titles):
+            y = 1.7 + i * step
+            self.write(s, 5.3, y, 0.65, step - 0.04, ["%02d" % (i + 1)], size, self.accent, True,
+                       anchor=MSO_ANCHOR.MIDDLE)
+            self.write(s, 6.1, y, 6.5, step - 0.04, [t], size, anchor=MSO_ANCHOR.MIDDLE)
+        self.number(s, num)
+        self.notes(s, "", image)
+
+    def side(self, item, image, num, left):
+        s = self.new_slide()
+        img_x, x = (0, 6.35) if left else (7.65, 0.65)
+        self.photo(s, image, img_x, 0, 5.683, 7.5)
+        w = 6.35
+        self.heading(s, x, 0.35, w, 1.35, item["title"], 36)
+        self.box(s, x, 1.87, 1.2, 0.08, self.accent)
+        self.paragraph(s, x, 2.15, w, 0.75, item["lead"], 18, 13, color=self.muted)
+        bottom = 5.95 if item["fact"] else 6.95
+        self.bullets(s, x, 3.1, w, bottom - 3.1, item["bullets"])
+        self.fact(s, x, 6.1, w, 0.9, item["fact"])
+        self.number(s, num, x + w - 0.6)
+        self.notes(s, item["notes"], image)
+
+    def grid(self, item, image, num):
+        s = self.new_slide()
+        self.heading(s, 0.65, 0.3, 7.2, 1.3, item["title"], 36)
+        self.box(s, 0.65, 1.76, 1.2, 0.08, self.accent)
+        self.paragraph(s, 0.65, 2.02, 7.2, 0.8, item["lead"], 18, 13, color=self.muted)
+        self.photo(s, image, 8.25, 0.35, 4.43, 2.55)
+        bullets = item["bullets"]
+        w, h = 5.915, 1.5
+        size = min(fit_size([b], w - 1.15, h - 0.24, 18, 12) for b in bullets)
+        for i, b in enumerate(bullets):
+            x, y = 0.65 + (i % 2) * (w + 0.2), 3.15 + (i // 2) * (h + 0.18)
+            width = 12.03 if i == len(bullets) - 1 and i % 2 == 0 else w
+            self.box(s, x, y, width, h, self.panel, MSO_SHAPE.ROUNDED_RECTANGLE)
+            self.write(s, x + 0.22, y, 0.6, h, ["%02d" % (i + 1)], 20, self.accent, True, anchor=MSO_ANCHOR.MIDDLE)
+            self.write(s, x + 0.95, y + 0.1, width - 1.15, h - 0.2, [b], size, anchor=MSO_ANCHOR.MIDDLE)
+        self.fact(s, 0.65, 6.5, 12.03, 0.62, item["fact"])
+        self.number(s, num)
+        self.notes(s, item["notes"], image)
+
+    def band(self, item, image, num):
+        s = self.new_slide()
+        self.photo(s, image, 0, 0, 13.333, 3.15, color=self.bg, vertical=True,
+                   shade=[(0, 0.05), (0.35, 0.25), (0.68, 0.88), (1, 1.0)])
+        self.heading(s, 0.65, 2.05, 12.0, 0.95, item["title"], 38)
+        self.paragraph(s, 0.65, 3.15, 12.0, 0.62, item["lead"], 18, 13, color=self.muted)
+        bullets = item["bullets"]
+        w = (12.03 - 0.2 * (len(bullets) - 1)) / len(bullets)
+        size = min(fit_size([b], w - 0.36, 1.65, 18, 11) for b in bullets)
+        for i, b in enumerate(bullets):
+            x = 0.65 + i * (w + 0.2)
+            self.box(s, x, 3.95, w, 2.35, self.panel, MSO_SHAPE.ROUNDED_RECTANGLE)
+            self.box(s, x + 0.18, 4.14, 0.5, 0.07, self.accent)
+            self.write(s, x + 0.18, 4.45, w - 0.36, 1.7, [b], size)
+        self.fact(s, 0.65, 6.48, 12.03, 0.64, item["fact"])
+        self.number(s, num)
+        self.notes(s, item["notes"], image)
+
+    def final(self, content, image, num):
+        s = self.new_slide()
+        self.photo(s, image, 0, 0, 13.333, 7.5, color=self.bg, shade=[(0, 0.86), (1, 0.86)])
+        thanks = "Спасибо за внимание!" if content["lang"] == "ru" else "Thank you!"
+        self.heading(s, 0.9, 0.45, 11.5, 1.1, thanks, 46, align=PP_ALIGN.CENTER)
+        self.box(s, 5.9, 1.75, 1.53, 0.09, self.accent)
+        self.paragraph(s, 1.4, 2.1, 10.5, 1.45, content["conclusion"], 22, 15,
+                       align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+        items = content["takeaways"]
+        if items:
+            w = 3.8
+            start = (13.333 - len(items) * w - (len(items) - 1) * 0.25) / 2
+            size = min(fit_size([t], w - 0.4, 1.35, 18, 12) for t in items)
+            for i, t in enumerate(items):
+                x = start + i * (w + 0.25)
+                self.box(s, x, 4.0, w, 2.25, self.panel, MSO_SHAPE.ROUNDED_RECTANGLE)
+                self.write(s, x, 4.18, w, 0.4, ["%02d" % (i + 1)], 20, self.accent, True, align=PP_ALIGN.CENTER)
+                self.write(s, x + 0.2, 4.7, w - 0.4, 1.4, [t], size, align=PP_ALIGN.CENTER, anchor=MSO_ANCHOR.MIDDLE)
+        self.number(s, num)
+        self.notes(s, "", image)
 
 
-def add_photo(slide, photo: dict[str, Any] | None, x: float, y: float, w: float, h: float,
-              palette: dict[str, Any]) -> None:
-    add_shape(slide, x - 0.045, y - 0.045, w + 0.09, h + 0.09, palette["accent"], True)
-    if photo and photo.get("data"):
-        data = crop_image(photo["data"], w / h)
-        slide.shapes.add_picture(io.BytesIO(data), Inches(x), Inches(y), width=Inches(w), height=Inches(h))
-        add_shape(slide, x, y + h - 0.34, w, 0.34, palette["panel"])
-        add_text(slide, x + 0.08, y + h - 0.29, w - 0.16, 0.22, photo_credit(photo)[:110], 7.2, palette["muted"], font=palette["body"])
-    else:
-        add_shape(slide, x, y, w, h, palette["panel"], True)
-        add_text(slide, x + 0.2, y + h / 2 - 0.25, w - 0.4, 0.5, "Подходящее фото не найдено", 13, palette["muted"], font=palette["body"], align=PP_ALIGN.CENTER)
+def build_pptx(content, s):
+    theme = resolve_style(s)
+    deck = Deck(theme)
+    seed = zlib.crc32(s.topic.encode("utf-8"))
+    images = [img or {"data": placeholder(theme, seed + i), "credit": ""} for i, img in enumerate(s.images)]
+    count = len(content["slides"])
+    with_agenda = content["agenda"]
+    deck.cover(content, images[0])
+    num = 2
+    if with_agenda:
+        deck.agenda(content, images[count + 1], num)
+        num += 1
+    order = ("right", "grid", "left", "band")
+    for i, item in enumerate(content["slides"]):
+        kind = order[(i + s.layout_shift) % len(order)]
+        image = images[i + 1]
+        if kind == "grid":
+            deck.grid(item, image, num)
+        elif kind == "band":
+            deck.band(item, image, num)
+        else:
+            deck.side(item, image, num, left=(kind == "left"))
+        num += 1
+    deck.final(content, images[count + 2], num)
+    deck.prs.core_properties.title = content["title"]
+    deck.prs.core_properties.author = "Presentation Bot v" + VER
+    out = io.BytesIO()
+    deck.prs.save(out)
+    return out.getvalue()
 
 
-def add_footer(slide, palette: dict[str, Any], number: int, total: int) -> None:
-    add_shape(slide, 0, 7.44, SLIDE_W * number / max(total, 1), 0.06, palette["accent"])
-    add_text(slide, 0.58, 7.08, 3.0, 0.2, datetime.now().strftime("%d.%m.%Y"), 8.5, palette["muted"], font=palette["body"])
-    add_text(slide, 11.3, 7.06, 1.4, 0.22, f"{number:02d} / {total:02d}", 8.5, palette["muted"], font=palette["body"], align=PP_ALIGN.RIGHT)
+# ======================= ГЕНЕРАЦИЯ И ОТПРАВКА =======================
 
-
-def add_cover(prs, content: dict[str, Any], s: Session, palette: dict[str, Any], photo, total: int) -> None:
-    slide = prs.slides.add_slide(prs.slide_layouts[6])
-    set_background(slide, palette["bg"])
-    add_shape(slide, 0.55, 0.55, 0.09, 1.0, palette["accent"], True)
-    title = clean_text(content.get("title") or s.topic, 150)
-    add_text(slide, 0.82, 1.0, 5.9, 2.05, title, 35 if len(title) < 45 else 28,
-             palette["text"], font=palette["head"], bold=True)
-    add_shape(slide, 0.85, 3.25, 1.5, 0.07, palette["accent"], True)
-    subtitle = clean_text(content.get("subtitle"), 220)
-    if subtitle:
-        add_text(slide, 0.85, 3.58, 5.8, 0.8, subtitle, 18, palette["accent"], font=palette["body"])
-    intro = clean_text(content.get("intro"), 450)
-    if intro:
-        add_shape(slide, 0.82, 4.8, 5.9, 1.15, palette["panel"], True)
-        add_text(slide, 1.02, 4.98, 5.5, 0.78, intro, 13, palette["muted"], font=palette["body"])
-    add_photo(slide, photo, 7.05, 0.82, 5.55, 5.85, palette)
-    add_footer(slide, palette, 1, total)
-    slide.notes_slide.notes_text_frame.text = "Титульный слайд.\n\n" + photo_notes(photo)
-
-
-def add_content_slide(prs, item: dict[str, Any], photo, s: Session,
-                      palette: dict[str, Any], number: int, total: int, index: int) -> None:
-    slide = prs.slides.add_slide(prs.slide_layouts[6])
-    set_background(slide, palette["bg"])
-    title = clean_text(item.get("title") or f"Слайд {number - 1}", 120)
-    add_text(slide, 0.7, 0.42, 11.7, 0.76, title, 27 if len(title) < 45 else 23,
-             palette["text"], font=palette["head"], bold=True)
-    add_shape(slide, 0.74, 1.25, 1.15, 0.06, palette["accent"], True)
-    lead = clean_text(item.get("lead"), 220)
-    if lead:
-        add_text(slide, 0.74, 1.44, 11.7, 0.52, lead, 13, palette["muted"], font=palette["body"], italic=True)
-    # Alternate image placement to create visual rhythm across the deck.
-    if index % 2 == 0:
-        image_x, text_x = 0.78, 6.35
-    else:
-        image_x, text_x = 7.5, 0.78
-    add_photo(slide, photo, image_x, 2.1, 5.0, 4.4, palette)
-    bullets = item.get("bullets", [])[:4]
-    row_h = 0.88
-    for i, bullet in enumerate(bullets):
-        y = 2.18 + i * row_h
-        add_shape(slide, text_x, y + 0.12, 0.08, 0.32, palette["accent"], True)
-        text = clean_text(bullet, 240)
-        add_text(slide, text_x + 0.2, y, 5.65, 0.78, text, 15 if len(text) < 115 else 13.5,
-                 palette["text"], font=palette["body"])
-    fact = clean_text(item.get("fact"), 200)
-    if fact:
-        add_shape(slide, text_x, 5.95, 5.85, 0.55, palette["panel"], True)
-        add_text(slide, text_x + 0.13, 6.05, 5.58, 0.34, "✦ " + fact, 10.5, palette["accent"], font=palette["body"])
-    add_footer(slide, palette, number, total)
-    notes = clean_text(item.get("speaker_notes"), 1300)
-    slide.notes_slide.notes_text_frame.text = notes + "\n\n" + photo_notes(photo)
-
-
-def add_ending(prs, content: dict[str, Any], s: Session, palette: dict[str, Any], photo, total: int) -> None:
-    slide = prs.slides.add_slide(prs.slide_layouts[6])
-    set_background(slide, palette["bg"])
-    heading = "Главное" if s.lang == "ru" else "Key takeaways"
-    add_text(slide, 0.82, 0.85, 5.9, 0.8, heading, 34, palette["text"], font=palette["head"], bold=True)
-    conclusion = clean_text(content.get("conclusion"), 450)
-    if conclusion:
-        add_text(slide, 0.86, 1.75, 5.8, 1.1, conclusion, 15, palette["muted"], font=palette["body"])
-    takeaways = content.get("takeaways", [])[:3]
-    for i, point in enumerate(takeaways):
-        y = 3.15 + i * 0.88
-        add_shape(slide, 0.86, y, 5.8, 0.65, palette["panel"], True)
-        add_text(slide, 1.06, y + 0.12, 5.4, 0.4, f"0{i + 1}  {clean_text(point, 140)}", 13, palette["text"], font=palette["body"])
-    add_photo(slide, photo, 7.12, 0.9, 5.45, 5.7, palette)
-    add_footer(slide, palette, total, total)
-    slide.notes_slide.notes_text_frame.text = conclusion + "\n\n" + photo_notes(photo)
-
-
-def build_pptx(content: dict[str, Any], s: Session,
-               images: list[dict[str, Any] | None], cover_photo: dict[str, Any] | None) -> bytes:
-    prs = Presentation()
-    prs.slide_width, prs.slide_height = Inches(SLIDE_W), Inches(SLIDE_H)
-    prs.core_properties.title = clean_text(content.get("title") or s.topic, 240)
-    prs.core_properties.subject = s.topic
-    prs.core_properties.author = "MinePoo Presentation Bot"
-    prs.core_properties.created = datetime.now()
-    theme = THEMES[s.theme]
-    palette = {k: to_rgb(theme[k]) for k in ("bg", "panel", "accent", "accent2", "text", "muted")}
-    palette["head"], palette["body"] = theme["head"], theme["body"]
-    slides = content.get("slides", [])
-    total = len(slides) + 2
-    add_cover(prs, content, s, palette, cover_photo, total)
-    for i, item in enumerate(slides):
-        photo = images[i] if i < len(images) else None
-        add_content_slide(prs, item, photo, s, palette, i + 2, total, i)
-    add_ending(prs, content, s, palette, cover_photo, total)
-    output = io.BytesIO()
-    prs.save(output)
-    return output.getvalue()
-
-# -----------------------------------------------------------------------------
-# Generation, editing and delivery
-# -----------------------------------------------------------------------------
-STAGES = ["🧠 GigaChat готовит содержание…", "🖼 Ищу фотографии для слайдов…", "🎨 Собираю оформление…", "📦 Отправляю PowerPoint…"]
-
-
-async def send_rebuilt(chat_id: int, context: ContextTypes.DEFAULT_TYPE, s: Session, caption: str) -> None:
-    if not s.last_content or s.last_images is None:
-        await context.bot.send_message(chat_id=chat_id, text="Сначала создай презентацию.")
-        return
-    data = build_pptx(s.last_content, s, s.last_images, s.last_cover)
-    if len(data) > MAX_PPTX_MB * 1024 * 1024:
-        raise RuntimeError("Файл слишком большой. Попробуй уменьшить число слайдов.")
-    name = re.sub(r"[^\w -]+", "", s.topic, flags=re.UNICODE).strip().replace(" ", "_")[:45] or "presentation"
-    await context.bot.send_document(chat_id=chat_id, document=InputFile(io.BytesIO(data), filename=name + ".pptx"), caption=caption[:1000])
-
-
-async def rebuild_and_send(chat_id: int, context: ContextTypes.DEFAULT_TYPE, s: Session, caption: str) -> None:
-    try:
-        await send_rebuilt(chat_id, context, s, caption)
-    except Exception as exc:
-        log.exception("Could not rebuild presentation")
-        await context.bot.send_message(chat_id=chat_id, text="Ошибка пересборки: " + str(exc)[:300])
-
-
-async def generate_presentation(chat_id: int, context: ContextTypes.DEFAULT_TYPE, s: Session) -> None:
-    s.busy = True
-    started = time.monotonic()
-    status = await context.bot.send_message(chat_id=chat_id, text=STAGES[0])
-    ai_ok, model = True, ""
-    try:
-        try:
-            content, model = await generate_content(s)
-        except Exception as exc:
-            ai_ok = False
-            log.exception("GigaChat failed; creating fallback content")
-            content = fallback_content(s)
-            model = "резервный шаблон"
-        await status.edit_text(STAGES[1])
-        cover, images = await fetch_all_photos(content, s)
-        s.last_content, s.last_images, s.last_cover = content, images, cover
-        await status.edit_text(STAGES[2])
-        data = build_pptx(content, s, images, cover)
-        if len(data) > MAX_PPTX_MB * 1024 * 1024:
-            # Re-encode images at lower resolution/quality, then rebuild.
-            def smaller(photo):
-                if not photo or not photo.get("data"):
-                    return photo
-                try:
-                    with Image.open(io.BytesIO(photo["data"])) as im:
-                        im.thumbnail((950, 750), Image.Resampling.LANCZOS)
-                        buf = io.BytesIO()
-                        im.convert("RGB").save(buf, "JPEG", quality=68, optimize=True)
-                    copy = dict(photo)
-                    copy["data"] = buf.getvalue()
-                    return copy
-                except Exception:
-                    return photo
-            images = [smaller(x) for x in images]
-            cover = smaller(cover)
-            s.last_images, s.last_cover = images, cover
-            data = build_pptx(content, s, images, cover)
-        if len(data) > MAX_PPTX_MB * 1024 * 1024:
-            raise RuntimeError("PowerPoint превышает лимит 19 МБ.")
-        await status.edit_text(STAGES[3])
-        name = re.sub(r"[^\w -]+", "", s.topic, flags=re.UNICODE).strip().replace(" ", "_")[:45] or "presentation"
-        found = sum(1 for item in images if item)
-        missing = len(images) - found
-        caption = (f"✅ Готово за {int(time.monotonic() - started)} сек.\n"
-                   f"📑 Слайдов: {len(content.get('slides', [])) + 2}\n"
-                   f"🖼 Фото на содержательных слайдах: {found}/{len(images)}\n"
-                   f"🎨 Оформление: {s.theme_label}\n📦 Размер: {len(data) / 1048576:.1f} МБ")
-        if missing:
-            caption += f"\nℹ️ Для {missing} слайдов не удалось найти отдельное фото; проверь подключение или тему."
-        caption += f"\n🤖 GigaChat: {model}" if ai_ok else "\n⚠️ GigaChat не ответил — использован резервный текст. Проверь /status."
-        await context.bot.send_document(chat_id=chat_id, document=InputFile(io.BytesIO(data), filename=name + ".pptx"), caption=caption[:1000])
-        rows, row = [], []
-        for i, _slide in enumerate(content.get("slides", [])[:20]):
-            row.append(InlineKeyboardButton(str(i + 1), callback_data=f"edit:{i}"))
-            if len(row) == 5:
-                rows.append(row)
-                row = []
-        if row:
+def result_keyboard(s):
+    rows, row = [], []
+    for i in range(len(s.content["slides"])):
+        row.append(InlineKeyboardButton("✏️ %d" % (i + 1), callback_data="edit:%d" % i))
+        if len(row) == 4:
             rows.append(row)
-        rows.append([InlineKeyboardButton("🎲 Случайное оформление", callback_data="random_style"), InlineKeyboardButton("🔄 Пересоздать", callback_data="regenerate")])
-        await context.bot.send_message(chat_id=chat_id, text="✏️ Нажми номер слайда, чтобы изменить его заголовок.", reply_markup=InlineKeyboardMarkup(rows))
-        await status.edit_text("✅ Презентация готова!")
-    except Exception as exc:
-        log.exception("Presentation generation failed")
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([InlineKeyboardButton("🖼 Другие фото", callback_data="photos"),
+                 InlineKeyboardButton("🎭 Другие макеты", callback_data="layout")])
+    rows.append([InlineKeyboardButton("🎲 Другая тема", callback_data="rand"),
+                 InlineKeyboardButton("🔄 Заново", callback_data="go")])
+    return InlineKeyboardMarkup(rows)
+
+
+def used_images(s):
+    """Фото, которые реально попадут в файл (без плана, если слайдов мало)."""
+    n = len(s.content["slides"])
+    keep = [s.images[0]] + s.images[1:n + 1] + [s.images[n + 2]]
+    if s.content["agenda"]:
+        keep.append(s.images[n + 1])
+    return keep
+
+
+async def send_deck(context, chat_id, s, caption):
+    data = await asyncio.to_thread(build_pptx, s.content, s)
+    name = re.sub(r"[^\w\- ]+", "", s.content["topic"]).strip()[:40] or "presentation"
+    await context.bot.send_document(
+        chat_id=chat_id, document=InputFile(io.BytesIO(data), filename=name + ".pptx"),
+        caption=caption[:1000], reply_markup=result_keyboard(s),
+        read_timeout=120, write_timeout=120)
+
+
+async def run_job(update, context, s, job):
+    """job: new - всё заново, photos - новые фото, rebuild - только пересборка."""
+    chat_id = update.effective_chat.id
+    s.busy = True
+    status = None
+    started = time.monotonic()
+    try:
+        status = await context.bot.send_message(chat_id, "⏳ Начинаю…")
+
+        async def progress(text):
+            try:
+                await status.edit_text(text)
+            except Exception:
+                pass
+
+        if job == "new":
+            await progress("🧠 GigaChat составляет план…")
+            content = await generate_content(s, progress)
+        else:
+            content = s.content
+        if job in ("new", "photos"):
+            await progress("🖼 Ищу фото для каждого слайда…")
+            s.photo_round = 0 if job == "new" else s.photo_round + 1
+            images = await collect_images(content, s.topic, s.photo_round)
+            s.content, s.images = content, images
+        total = len(content["slides"]) + (3 if content["agenda"] else 2)
+        await progress("📦 Собираю файл…")
+        photos = used_images(s)
+        found = sum(1 for x in photos if x)
+        caption = "✅ Готово за %d с\n📄 Слайдов: %d\n🎨 %s\n🖼 Фото из интернета: %d из %d" % (
+            time.monotonic() - started, total, THEMES[resolve_style(s)][0], found, len(photos))
+        if found < len(photos):
+            caption += " (на остальных абстрактный фон, попробуйте «Другие фото»)"
+        caption += "\n🤖 %s\nАвторы фото указаны в заметках к слайдам." % content.get("model", "GigaChat")
+        await send_deck(context, chat_id, s, caption)
         try:
-            await status.edit_text("😔 Не получилось создать презентацию.\n" + str(exc)[:400] + "\nПроверь /status и Logs в Render.")
+            await status.delete()
         except Exception:
-            await context.bot.send_message(chat_id=chat_id, text="Ошибка создания презентации: " + str(exc)[:400])
+            pass
+    except Exception as e:
+        log.exception("ошибка генерации")
+        message = "😔 Не получилось: " + (str(e) or type(e).__name__)[:300]
+        keyboard = InlineKeyboardMarkup([[InlineKeyboardButton("🔄 Повторить", callback_data="go")]])
+        try:
+            if status:
+                await status.edit_text(message, reply_markup=keyboard)
+            else:
+                await context.bot.send_message(chat_id, message, reply_markup=keyboard)
+        except Exception:
+            log.exception("не удалось сообщить об ошибке")
     finally:
         s.busy = False
 
-# -----------------------------------------------------------------------------
-# Render health endpoint and application startup
-# -----------------------------------------------------------------------------
-async def health(_request: web.Request) -> web.Response:
-    return web.json_response({"status": "ok", "service": "MinePoo", "version": VERSION})
+
+# ======================= КОМАНДЫ =======================
+
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    sessions.pop(update.effective_user.id, None)
+    await update.message.reply_text(
+        "Привет! Пришлите тему или длинный текст, и я сделаю презентацию .pptx с фото на каждом слайде.\n\n"
+        "/help /status /content /cancel\n(версия %s)" % VER)
 
 
-async def main() -> None:
-    if not BOT_TOKEN:
-        raise RuntimeError("Добавь BOT_TOKEN в Render → Environment")
-    if not GIGACHAT_AUTH_KEY:
-        raise RuntimeError("Добавь GIGACHAT_AUTH_KEY в Render → Environment")
-    if not VERIFY_SSL:
-        log.warning("GigaChat SSL verification is disabled. Enable GIGACHAT_VERIFY_SSL=true when possible.")
+async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        "📚 1. Напишите тему (или вставьте текст)\n2. Выберите число слайдов и оформление\n3. Нажмите «Создать»\n\n"
+        "После файла можно менять заголовки, фото, макеты и тему.\n/status — проверить GigaChat\n"
+        "/content — текст последней презентации")
 
-    bot = Application.builder().token(BOT_TOKEN).build()
-    bot.add_handler(CommandHandler("start", cmd_start))
-    bot.add_handler(CommandHandler("help", cmd_help))
-    bot.add_handler(CommandHandler("status", cmd_status))
-    bot.add_handler(CommandHandler("content", cmd_content))
-    bot.add_handler(CommandHandler("cancel", cmd_cancel))
-    bot.add_handler(CallbackQueryHandler(on_callback))
-    bot.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
 
-    await bot.initialize()
-    await bot.start()
-    await bot.updater.start_polling(drop_pending_updates=True)
+async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    m = await update.message.reply_text("🔑 Проверяю GigaChat…")
+    try:
+        models = model_order(await get_models(await get_token(force=True)))
+        pexels = "подключён" if PEXELS_API_KEY else "не подключён (необязательно)"
+        await m.edit_text("✅ GigaChat работает\n🤖 Порядок моделей: %s\n🖼 Pexels: %s" % (", ".join(models[:5]), pexels))
+    except Exception as e:
+        await m.edit_text("❌ GigaChat недоступен: " + str(e)[:300])
 
-    web_app = web.Application()
-    web_app.router.add_get("/", health)
-    web_app.router.add_get("/health", health)
-    runner = web.AppRunner(web_app)
+
+async def cmd_content(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    s = get_session(update.effective_user.id)
+    if not s.content:
+        await update.message.reply_text("❌ Сначала создайте презентацию")
+        return
+    text = "📋 %s\n\n" % s.content["title"]
+    for i, sl in enumerate(s.content["slides"], 1):
+        text += "%d. %s\n%s\n\n" % (i, sl["title"], "\n".join("• " + b for b in sl["bullets"]))
+    for i in range(0, len(text), 4000):
+        await update.message.reply_text(text[i:i + 4000])
+
+
+async def cmd_cancel(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    get_session(update.effective_user.id).editing_slide = None
+    await update.message.reply_text("❌ Отменено")
+
+
+async def on_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    s = get_session(update.effective_user.id)
+    text = (update.message.text or "").strip()
+    if not text:
+        return
+    if s.busy:
+        await update.message.reply_text("⏳ Подождите, я ещё делаю предыдущую.")
+        return
+    if s.editing_slide is not None:
+        index, s.editing_slide = s.editing_slide, None
+        if s.content and index < len(s.content["slides"]):
+            s.content["slides"][index]["title"] = clamp(text, 60)
+            await run_job(update, context, s, "rebuild")
+        return
+    if len(text) > 220:
+        s.source = text[:8000]
+        s.topic = normalize_topic(text.split("\n")[0][:80]) or "Презентация по тексту"
+    else:
+        s.source, s.topic = "", normalize_topic(text)
+    if s.topic in s.history:
+        s.history.remove(s.topic)
+    s.history = (s.history + [s.topic])[-5:]
+    await update.message.reply_text(settings_text(s), reply_markup=settings_keyboard(s))
+
+
+async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    q = update.callback_query
+    s = get_session(q.from_user.id)
+    action, _, value = (q.data or "").partition(":")
+    if s.busy:
+        await q.answer("Уже работаю, подождите 🙂")
+        return
+    if action == "n" and value.isdigit() and int(value) in COUNTS:
+        s.count = int(value)
+    elif action == "lang" and value in ("ru", "en"):
+        s.lang = value
+    elif action == "style" and (value == "auto" or value in THEMES):
+        s.style = value
+    elif action == "hist" and value.isdigit() and int(value) < len(s.history):
+        s.topic, s.source = s.history[int(value)], ""
+    elif action == "go":
+        if not s.topic:
+            await q.answer("Сначала напишите тему")
+            return
+        s.busy = True  # сразу, чтобы двойное нажатие не запустило две генерации
+        await q.answer()
+        await run_job(update, context, s, "new")
+        return
+    elif action in ("photos", "layout", "rand", "edit"):
+        if not s.content:
+            await q.answer("Бот перезапускался — создайте презентацию заново", show_alert=True)
+            return
+        if action == "edit":
+            await q.answer()
+            if value.isdigit() and int(value) < len(s.content["slides"]):
+                s.editing_slide = int(value)
+                await q.message.reply_text("✏️ Пришлите новый заголовок слайда %d (или /cancel)" % (int(value) + 1))
+            return
+        if action == "layout":
+            s.layout_shift += 1
+        elif action == "rand":
+            s.style = random.choice([k for k in THEMES if k != resolve_style(s)])
+        s.busy = True
+        await q.answer()
+        await run_job(update, context, s, "photos" if action == "photos" else "rebuild")
+        return
+    await q.answer()
+    await refresh(q, s)
+
+
+# ======================= ЗАПУСК =======================
+
+async def health(_request):
+    return web.Response(text="OK")
+
+
+async def main():
+    log.info("v%s | token:%s key:%s pexels:%s", VER, bool(BOT_TOKEN), bool(GIGACHAT_AUTH_KEY), bool(PEXELS_API_KEY))
+    if not BOT_TOKEN or not GIGACHAT_AUTH_KEY:
+        log.error("Нужны BOT_TOKEN и GIGACHAT_AUTH_KEY")
+        return
+    # веб-сервер поднимаем первым: Render ждёт открытый порт
+    site_app = web.Application()
+    site_app.router.add_get("/", health)
+    site_app.router.add_get("/health", health)
+    runner = web.AppRunner(site_app)
     await runner.setup()
-    site = web.TCPSite(runner, "0.0.0.0", PORT)
-    await site.start()
-    log.info("MinePoo v%s started on port %s", VERSION, PORT)
+    await web.TCPSite(runner, "0.0.0.0", PORT).start()
+
+    app = Application.builder().token(BOT_TOKEN).concurrent_updates(True).build()
+    for name, handler in (("start", cmd_start), ("help", cmd_help), ("status", cmd_status),
+                          ("content", cmd_content), ("cancel", cmd_cancel)):
+        app.add_handler(CommandHandler(name, handler))
+    app.add_handler(CallbackQueryHandler(on_callback))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_message))
+    await app.initialize()
+    await app.start()
+    await app.updater.start_polling(drop_pending_updates=True)
+    log.info("Бот запущен, версия %s", VER)
     try:
         await asyncio.Event().wait()
     finally:
+        await app.updater.stop()
+        await app.stop()
+        await app.shutdown()
         await runner.cleanup()
-        if bot.updater and bot.updater.running:
-            await bot.updater.stop()
-        await bot.stop()
-        await bot.shutdown()
 
 
 if __name__ == "__main__":
     try:
         asyncio.run(main())
     except (KeyboardInterrupt, SystemExit):
-        log.info("MinePoo stopped")
+        pass
